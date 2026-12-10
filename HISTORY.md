@@ -1,0 +1,126 @@
+# SDR Radio — history log
+
+Package `com.therondunn007.sdr`. Working name "SDR Radio" (Theron can rename later).
+Receive-only SDR app for Theron's Samsung Galaxy Z Fold 5, using his saved
+"SDR kit": RTL-SDR Blog V4L dongle (RTL2832U + R828S, 500 kHz–1.766 GHz,
+built-in HF upconverter) with dipole antenna kit, USB-C OTG adapter,
+FlightAware 1090 MHz ADS-B antenna. Repo: github.com/therondunn007/sdr-radio
+(public). Release URL pattern:
+`https://github.com/therondunn007/sdr-radio/releases/download/v<ver>/sdr-radio.apk`
+
+## Spec (Theron, Dec 9, 2026)
+- Receive-only. NO transmit (needs a HackRF-type device + separate amateur
+  license). Must use ALL of the kit equipment.
+- Live spectrum display AND live waterfall graph.
+- FM/AM demodulation with audio output; frequency entry + presets for
+  airband 118–137 MHz, FM broadcast 88–108 MHz, NOAA weather ~162 MHz,
+  2m/70cm ham, ADS-B 1090 MHz.
+- ADS-B 1090 MHz decoding (Mode S DF17, CPR positions) with a RADAR-TYPE
+  display: range rings, aircraft markers, all aircraft info (callsign,
+  altitude, speed, heading, distance).
+- DEMO/SIMULATED MODE: look the app over and adjust it BEFORE the equipment
+  arrives; demo shows a simulated waterfall/spectrum and simulated aircraft
+  on the radar with no dongle plugged in.
+- USB permission flow (Android USB Host API, user grants access on plug-in).
+- Waterfall signal identification: a peak standing out above the noise gets
+  a label at the bottom of the waterfall under the signal — frequency,
+  likely service from a built-in allocation table, modulation/bandwidth
+  where determinable, signal strength. Unknown signals are labeled unknown
+  with frequency + strength; never guess.
+- Waterfall zoom: pinch and/or zoom buttons zoom into a band and back out to
+  the full span; signal ID labels and frequency scale stay correct at every
+  zoom level.
+- Waterfall fine-tune: tap/drag on the waterfall moves the tuned frequency
+  to that spot; fine step buttons and/or a fine slider for precise
+  adjustment; tuned marker and signal ID labels follow the tuned frequency.
+- Radar tap detail (required): tapping an aircraft target opens a detail
+  view with everything it broadcasts — callsign, ICAO, lat/lon, altitude,
+  ground speed, heading/track, vertical rate, squawk, distance/bearing from
+  the phone. Radar keeps running underneath while details are open.
+- Radar side list: a list panel next to the radar showing every aircraft
+  detected, each row with callsign, altitude, distance, nearest first.
+  Tapping a row opens the same detail view. List and radar stay in sync,
+  updating live. Two-way link: tapping a list row also centers/highlights
+  that target on the radar and shows its details.
+- ATC frequency lookup (required): for each ADS-B aircraft, estimate the ATC
+  frequency it is likely on from its position and altitude, using a bundled
+  ATC frequency database (ARTCC sector frequencies for en-route aircraft at
+  altitude; approach/departure/tower for low aircraft near an airport).
+  Shown in the aircraft detail view, clearly labeled as an ESTIMATE (the
+  aircraft does not broadcast its frequency; sectors split/combine and
+  handoffs happen). Tapping the estimated frequency tunes the SDR receiver
+  straight to it. Bundled snapshot carries a "data as of" date shown in
+  the app, since sector data changes over time.
+- Dual-dongle support (required): two RTL-SDR dongles at once via a USB hub —
+  one stays parked on 1090 MHz for ADS-B, the second follows the tuned voice
+  frequency, so ATC can be heard while ADS-B keeps running. The app manages
+  two USB SDR devices and two sample streams at the same time, shows which
+  dongle is doing what, and falls back gracefully to single-dongle mode when
+  only one is plugged in (ADS-B and voice share that one dongle, with a clear
+  note that they cannot run together on one dongle). USB permission is
+  handled for both devices.
+- Device profiles (required): the app ships with profiles for Theron's exact
+  kit. Detecting the RTL-SDR Blog V4L (USB vendor/product IDs) loads the
+  V4L-specific configuration: R828S tuner settings, 500 kHz–1.766 GHz range,
+  gain tables and sample rates suited to that tuner, 1 PPM TCXO (minimal
+  frequency error). Each dongle gets a role profile: ADS-B dongle on 1090 MHz
+  paired with the FlightAware antenna, voice dongle paired with the dipole
+  antenna kit. A per-dongle frequency-correction (PPM offset) setting lets
+  any small error be calibrated once the hardware arrives. The app
+  recognizes his kit as the supported, tested configuration — not a generic
+  dongle.
+- Sensible extras (authorized Dec 9, 2026): airband scanner (sweep 118–137,
+  stop on active), squelch, audio WAV recording, favorite frequency
+  bookmarks, signal-strength meter, ADS-B aircraft list sorted by distance,
+  tap-an-aircraft for full details, position trails, phone GPS as radar
+  center with range/bearing. Core first; extras audited too.
+- HARD GATE (Theron, twice before on other builds): audit the code for bugs
+  BEFORE publishing. Audit, fix, then publish. No unaudited release.
+
+## Toolchain (proven Motion Watch pattern, no Gradle)
+Android SDK `~/android-sdk` (build-tools 34.0.0, platform android-34),
+Kotlin 1.9.24 at `~/kotlin/kotlinc`, Temurin JDK 17 at `~/jdk-17.0.21.1+2`.
+aapt2 + kotlinc + d8 + zipalign + apksigner. minSdk 26, targetSdk 34
+(do not raise blindly). Build: `./build.sh`. Pure-Kotlin RTL-SDR driver
+via USB Host API (librtlsdr as protocol reference); no NDK.
+Stable keystore `sdr-radio.keystore` (alias sdrradio) — NEVER regenerate.
+`gh` CLI is present but NOT authenticated; GitHub repo + release upload go
+through the parent agent's browser (Motion Watch pattern).
+
+## Testing limits
+No SDR dongle, no usable phone/emulator in this environment. The app
+CANNOT be run against real hardware here. Verified here: clean compile,
+badging (sdkVersion 26 / targetSdk 34), signature + cert fingerprint,
+demo mode exercising waterfall + radar UI without hardware. Theron's phone
+is the only real test; name untested-on-real-phone steps as untested.
+
+## Version log
+- v1.0 (code 1): first build. Full `./build.sh` passes (Dec 10, 2026 ~04:30 CST):
+  SIGNATURE OK, package com.therondunn007.sdr, sdkVersion 26, targetSdk 34,
+  APK 795,504 bytes.
+  Stable signing cert SHA-256
+  5ed343f441e1bb2bf43b6d1fce66ace75f7580a9af73240e0a669a46c55eb4d8 (CN=SDR Radio,
+  O=Theron Dunn, C=US) — keystore `sdr-radio.keystore`, NEVER regenerate.
+- Audit gate (Dec 10, 2026): full code audit of all 16 source files FAILED
+  the first build — 7 blockers (GPIO5 polarity inverted, V4L band routing
+  implemented as original V4, LNA AGC bit inverted, PLL fine-tune hardcoded,
+  Demo/Live toggle never switched sources, HF bypass ordering, DF21 squawk
+  dead), 24 majors, 16 minors. All fixed by three fix workers (driver/DSP,
+  UI, ADS-B), then re-audited: RE-AUDIT PASS — all 7 blockers + 24 majors
+  verified fixed in code with file:line evidence; JVM suite re-run 80/80.
+  Four extra minors from the re-audit (28.8 MHz boundary, B4 comment,
+  tracker-centre lock bypass, GPIO/band state ordering) fixed by the
+  coordinator. Final build Dec 10, 2026 ~05:04 CST: SIGNATURE OK, same cert
+  fingerprint, APK 807,792 bytes, SHA-256
+  5e06565e9973a20df6b7c853cc6648feb5c7735905f2b2f14834ec918bc047a7.
+  Downloadable copy: `~/workspace/your_files/sdr-radio/sdr-radio.apk`.
+- RELEASE STILL NEEDED (browser work, parent agent): create GitHub repo
+  github.com/therondunn007/sdr-radio (public), push sources, publish release
+  v1.0 with the APK, then run `make_qr.py 1.0` and decode-verify the QR +
+  share card against the release URL. `gh` CLI exists but is NOT
+  authenticated — do not attempt a CLI release without auth.
+- UNTESTED ON REAL HARDWARE (no dongle/phone/emulator here): driver register
+  sequences, GPIO/band routing, PLL lock, PPM sign, DF20/DF21 reception,
+  preamble thresholds on a live 1090 MHz signal, demo-mode rendering on the
+  Fold 5. Theron's phone + dongle is the only real test: demo mode first,
+  then live.
