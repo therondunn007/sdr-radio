@@ -292,8 +292,13 @@ class MainActivity : Activity() {
         amDemod = AmDemodulator(SdrConfig.RADIO_SAMPLE_RATE, 12000)
         rebuildFmDemod()
 
+        // v1.1: the Intent MUST be explicit (setPackage) — targetSdk 34
+        // bans FLAG_MUTABLE with an implicit Intent (IllegalArgumentException
+        // at startup, v1.0 crash). FLAG_MUTABLE stays: UsbManager fills in
+        // EXTRA_DEVICE / EXTRA_PERMISSION_GRANTED when it sends the broadcast.
         usbPermissionIntent = PendingIntent.getBroadcast(
-            this, 0, Intent(ACTION_USB_PERMISSION),
+            this, 0,
+            Intent(ACTION_USB_PERMISSION).setPackage(packageName),
             PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
