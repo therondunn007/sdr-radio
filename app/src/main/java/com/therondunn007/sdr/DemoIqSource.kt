@@ -1,0 +1,156 @@
+package com.therondunn007.sdr
+
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Simulated I/Q source: no hardware, just a noise floor plus three
+ * simulated signals whose frequencies are relative to [centerFreqHz], so
+ * retuning moves the whole scene. Lets Theron look the app over (spectrum,
+ * waterfall, signal ID) before the dongle arrives.
+ *
+ * The scene (offsets from center):
+ *  - Wide FM-like signal ~200 kHz wide at -200 kHz (frequency wobble).
+ *  - Narrow AM carrier with a 1 kHz tone at +150 kHz (carrier + sidebands).
+ *  - Weak narrow tone at +40 kHz.
+ * Amplitudes drift slowly (10–25 s periods) so the waterfall visibly
+ * breathes instead of sitting static.
+ *
+ * Owns its own generation thread and buffers; safe to run alongside a
+ * real [RtlSdrDriver] (demo and hardware never share state).
+ */
+class DemoIqSource(
+    var sampleRateHz: Int,
+    var centerFreqHz: Long
+) : IqSource {
+
+    companion object {
+        const val BLOCK_SAMPLES = 8192
+        const val FM_OFFSET_HZ = -200_000.0
+        const val FM_DEVIATION_HZ = 90_000.0
+        const val AM_OFFSET_HZ = 150_000.0
+        const val TONE_OFFSET_HZ = 40_000.0
+    }
+
+    @Volatile
+    private var running = false
+    private var thread: Thread? = null
+    private val stateLock = Any()
+
+    // Generation state (only touched by the generation thread).
+    private var sampleIndex = 0L
+    private var phaseFm = 0.0
+    private var phaseAm = 0.0
+    private var phaseTone = 0.0
+    private val rng = java.util.Random(0x5EEDL)
+
+    /** Retune the simulated scene (signals stay at fixed offsets). */
+    fun setCenterFrequencyHz(hz: Long) {
+        centerFreqHz = hz
+    }
+
+    override fun start(onSamples: (ByteArray, Int) -> Unit) {
+        synchronized(stateLock) {
+            if (running) return
+            running = true
+            val t = Thread({
+                generateLoop(onSamples)
+            }, "demo-iq-source")
+            t.isDaemon = true
+            thread = t
+            t.start()
+        }
+    }
+
+    override fun stop() {
+        val t: Thread?
+        synchronized(stateLock) {
+            if (!running) return
+            running = false
+            t = thread
+        }
+        try {
+            if (t !== Thread.currentThread()) t?.join(2000)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        synchronized(stateLock) { thread = null }
+    }
+
+    private fun generateLoop(onSamples: (ByteArray, Int) -> Unit) {
+        val buffer = ByteArray(BLOCK_SAMPLES * 2)
+        while (running) {
+            val rate = sampleRateHz.coerceIn(100_000, 3_200_000)
+            val blockNs = BLOCK_SAMPLES * 1_000_000_000L / rate
+            val startedNs = System.nanoTime()
+            try {
+                generateBlock(buffer, rate)
+            } catch (e: Exception) {
+                // Never let a generation bug kill the thread silently.
+                if (!running) break
+                try {
+                    Thread.sleep(50)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
+            }
+            if (!running) break
+            try {
+                onSamples(buffer, buffer.size)
+            } catch (_: Exception) {
+                break
+            }
+            // Pace to real time so the waterfall scrolls at the right rate.
+            val elapsedNs = System.nanoTime() - startedNs
+            val sleepNs = blockNs - elapsedNs
+            if (sleepNs > 0) {
+                try {
+                    Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun generateBlock(buffer: ByteArray, rate: Int) {
+        val fs = rate.toDouble()
+        val twoPi = 2.0 * PI
+        for (n in 0 until BLOCK_SAMPLES) {
+            val t = sampleIndex++.toDouble() / fs
+
+            // Wide FM-like signal: carrier wobbling +/-90 kHz at 800 Hz,
+            // plus a slower wobble for texture. Amplitude breathes slowly.
+            val fmInst = FM_OFFSET_HZ +
+                FM_DEVIATION_HZ * sin(twoPi * 800.0 * t) +
+                20_000.0 * sin(twoPi * 173.0 * t + 1.3)
+            phaseFm += twoPi * fmInst / fs
+            val fmAmp = 0.45 * (0.75 + 0.25 * sin(twoPi * t / 23.0 + 0.7))
+
+            // Narrow AM carrier at +150 kHz, 1 kHz tone, 80% modulation.
+            val amEnv = 0.32 * (0.8 + 0.2 * sin(twoPi * t / 17.0)) *
+                (1.0 + 0.8 * sin(twoPi * 1000.0 * t))
+            phaseAm += twoPi * AM_OFFSET_HZ / fs
+            val amAmp = amEnv
+
+            // Weak narrow tone at +40 kHz.
+            phaseTone += twoPi * TONE_OFFSET_HZ / fs
+            val toneAmp = 0.06 * (0.7 + 0.3 * sin(twoPi * t / 11.0 + 2.0))
+
+            // White noise floor.
+            val nI = (rng.nextFloat() * 2f - 1f) * 0.02f
+            val nQ = (rng.nextFloat() * 2f - 1f) * 0.02f
+
+            var i = fmAmp * cos(phaseFm) + amAmp * cos(phaseAm) +
+                toneAmp * cos(phaseTone) + nI
+            var q = fmAmp * sin(phaseFm) + amAmp * sin(phaseAm) +
+                toneAmp * sin(phaseTone) + nQ
+            i = i.coerceIn(-1.0, 1.0)
+            q = q.coerceIn(-1.0, 1.0)
+            buffer[2 * n] = ((i * 127.0 + 127.5).toInt().coerceIn(0, 255)).toByte()
+            buffer[2 * n + 1] = ((q * 127.0 + 127.5).toInt().coerceIn(0, 255)).toByte()
+        }
+    }
+}
