@@ -659,6 +659,83 @@ fun main() {
     check("FineTune clamps at band bottom", FineTune.applyStep(500000L, -1000L) == 500000L)
     check("FineTune clamps at band top", FineTune.applyStep(1766000000L, 25000L) == 1766000000L)
 
+    // ---------- 17. Demo audio router: single-source invariant (v1.6) ----------
+    // Theron (Dec 10, 2026 ~06:34 CST): switching AM -> FM left the
+    // flight-traffic radio AND the FM audio sounding at the same time.
+    // The router is the single source of truth: exactly one source
+    // (CLIPS / TTS / TONE / SILENT) for any inputs, and a source change
+    // is always stop-all-then-start. These tests assert the decision
+    // and the transition for every path in the bug report.
+    val r = DemoAudioRouter
+    // Clips own the audio whenever proven OR still proving (null).
+    check("router AM clips proven -> CLIPS", r.decide(true, true, DemoAtcClips.Category.GENERAL, true, null) == DemoAudioRouter.Source.CLIPS)
+    check("router FM clips proven -> CLIPS", r.decide(true, true, DemoAtcClips.Category.FM, true, null) == DemoAudioRouter.Source.CLIPS)
+    check("router NOAA clips proven -> CLIPS", r.decide(true, true, DemoAtcClips.Category.NOAA, true, null) == DemoAudioRouter.Source.CLIPS)
+    check("router AM clips proving -> CLIPS", r.decide(true, true, DemoAtcClips.Category.TOWER, null, null) == DemoAudioRouter.Source.CLIPS)
+    check("router FM clips proving -> CLIPS", r.decide(true, true, DemoAtcClips.Category.FM, null, true) == DemoAudioRouter.Source.CLIPS)
+    // Clips failed: TTS only on airband sets, only when TTS is up.
+    check("router AM clips fail + TTS up -> TTS", r.decide(true, true, DemoAtcClips.Category.TOWER, false, true) == DemoAudioRouter.Source.TTS)
+    check("router CENTER clips fail + TTS up -> TTS", r.decide(true, true, DemoAtcClips.Category.CENTER, false, true) == DemoAudioRouter.Source.TTS)
+    check("router FM clips fail + TTS up -> TONE", r.decide(true, true, DemoAtcClips.Category.FM, false, true) == DemoAudioRouter.Source.TONE)
+    check("router NOAA clips fail + TTS up -> TONE", r.decide(true, true, DemoAtcClips.Category.NOAA, false, true) == DemoAudioRouter.Source.TONE)
+    check("router HAM clips fail + TTS up -> TONE", r.decide(true, true, DemoAtcClips.Category.HAM, false, true) == DemoAudioRouter.Source.TONE)
+    // Clips failed and TTS down/unproven: tone fallback everywhere.
+    check("router AM clips fail + TTS down -> TONE", r.decide(true, true, DemoAtcClips.Category.GENERAL, false, false) == DemoAudioRouter.Source.TONE)
+    check("router FM clips fail + TTS unproven -> TONE", r.decide(true, true, DemoAtcClips.Category.FM, false, null) == DemoAudioRouter.Source.TONE)
+    // Silence: demo off, audio off, data-only band (ADS-B is silent).
+    check("router demo off -> SILENT", r.decide(false, true, DemoAtcClips.Category.GENERAL, true, true) == DemoAudioRouter.Source.SILENT)
+    check("router audio off -> SILENT", r.decide(true, false, DemoAtcClips.Category.GENERAL, true, true) == DemoAudioRouter.Source.SILENT)
+    check("router ADS-B clips proven -> SILENT", r.decide(true, true, DemoAtcClips.Category.NONE, true, true) == DemoAudioRouter.Source.SILENT)
+    check("router ADS-B clips proving -> SILENT", r.decide(true, true, DemoAtcClips.Category.NONE, null, null) == DemoAudioRouter.Source.SILENT)
+    // The reported bug: AM -> FM and FM -> AM retunes stay in CLIPS
+    // (one source, a retune — never a second source starting).
+    check("router AM->FM retune stays CLIPS", r.decide(true, true, DemoAtcClips.Category.FM, true, null) == DemoAudioRouter.Source.CLIPS)
+    check("router FM->AM retune stays CLIPS", r.decide(true, true, DemoAtcClips.Category.GENERAL, true, null) == DemoAudioRouter.Source.CLIPS)
+    // Sweep: clips available always wins over TTS (except NONE), for
+    // every category — TTS/tone can never sound while a clip plays.
+    var sweepOk = true
+    for (cat in DemoAtcClips.Category.values()) {
+        val got = r.decide(true, true, cat, true, true)
+        val want = if (cat == DemoAtcClips.Category.NONE) DemoAudioRouter.Source.SILENT else DemoAudioRouter.Source.CLIPS
+        if (got != want) sweepOk = false
+    }
+    check("router sweep: clips available wins in every band", sweepOk)
+    // Sweep: clips failed + TTS up -> TTS on ATC sets, TONE elsewhere.
+    var sweepOk2 = true
+    for (cat in DemoAtcClips.Category.values()) {
+        val got = r.decide(true, true, cat, false, true)
+        val want = when {
+            cat == DemoAtcClips.Category.NONE -> DemoAudioRouter.Source.SILENT
+            DemoAtcClips.isAtcSet(cat) -> DemoAudioRouter.Source.TTS
+            else -> DemoAudioRouter.Source.TONE
+        }
+        if (got != want) sweepOk2 = false
+    }
+    check("router sweep: clips failed -> TTS on ATC sets, TONE elsewhere", sweepOk2)
+    // Stateless: rapid successive retunes re-decide from scratch —
+    // the same inputs always give the same source, so retunes can
+    // never stack sources.
+    var rapidOk = true
+    val cats = listOf(DemoAtcClips.Category.GENERAL, DemoAtcClips.Category.FM, DemoAtcClips.Category.GENERAL, DemoAtcClips.Category.FM, DemoAtcClips.Category.NOAA, DemoAtcClips.Category.TOWER, DemoAtcClips.Category.FM)
+    for (cat in cats) {
+        if (r.decide(true, true, cat, true, null) != DemoAudioRouter.Source.CLIPS) rapidOk = false
+    }
+    check("router rapid retunes always decide CLIPS (stateless)", rapidOk)
+    // Transitions: a category change inside CLIPS is a retune, not a
+    // source switch; any real source change is stop-all-then-start.
+    check("transition CLIPS->CLIPS cat change -> RETUNE_CLIPS", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.CLIPS, true) == DemoAudioRouter.Transition.RETUNE_CLIPS)
+    check("transition CLIPS->CLIPS same cat -> NO_CHANGE", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.CLIPS, false) == DemoAudioRouter.Transition.NO_CHANGE)
+    check("transition CLIPS->TTS -> STOP_ALL_THEN_START", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.TTS, false) == DemoAudioRouter.Transition.STOP_ALL_THEN_START)
+    check("transition TTS->CLIPS -> STOP_ALL_THEN_START", r.transition(DemoAudioRouter.Source.TTS, DemoAudioRouter.Source.CLIPS, false) == DemoAudioRouter.Transition.STOP_ALL_THEN_START)
+    check("transition CLIPS->TONE -> STOP_ALL_THEN_START", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.TONE, false) == DemoAudioRouter.Transition.STOP_ALL_THEN_START)
+    check("transition TONE->CLIPS -> STOP_ALL_THEN_START", r.transition(DemoAudioRouter.Source.TONE, DemoAudioRouter.Source.CLIPS, false) == DemoAudioRouter.Transition.STOP_ALL_THEN_START)
+    check("transition TTS->TONE -> STOP_ALL_THEN_START", r.transition(DemoAudioRouter.Source.TTS, DemoAudioRouter.Source.TONE, false) == DemoAudioRouter.Transition.STOP_ALL_THEN_START)
+    check("transition SILENT->CLIPS -> STOP_ALL_THEN_START", r.transition(DemoAudioRouter.Source.SILENT, DemoAudioRouter.Source.CLIPS, false) == DemoAudioRouter.Transition.STOP_ALL_THEN_START)
+    check("transition CLIPS->SILENT -> STOP_ALL_THEN_START", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.SILENT, false) == DemoAudioRouter.Transition.STOP_ALL_THEN_START)
+    check("transition TTS->TTS cat change -> NO_CHANGE", r.transition(DemoAudioRouter.Source.TTS, DemoAudioRouter.Source.TTS, true) == DemoAudioRouter.Transition.NO_CHANGE)
+    check("transition TONE->TONE cat change -> NO_CHANGE", r.transition(DemoAudioRouter.Source.TONE, DemoAudioRouter.Source.TONE, true) == DemoAudioRouter.Transition.NO_CHANGE)
+    check("transition SILENT->SILENT -> NO_CHANGE", r.transition(DemoAudioRouter.Source.SILENT, DemoAudioRouter.Source.SILENT, false) == DemoAudioRouter.Transition.NO_CHANGE)
+
     println()
     if (failures == 0) {
         println("ALL TESTS PASSED")
