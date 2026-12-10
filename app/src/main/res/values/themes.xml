@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.SdrRadio" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0A1226</item>
+        <item name="android:textColorPrimary">#E8EEF7</item>
+        <item name="android:textColorSecondary">#9FB4D8</item>
+    </style>
+</resources>

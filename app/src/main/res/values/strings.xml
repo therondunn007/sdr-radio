@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SDR Radio</string>
+    <string name="status_no_dongle">No dongle — demo mode. Plug in the RTL-SDR to listen live.</string>
+    <string name="status_demo">DEMO — simulated signal, no dongle needed</string>
+    <string name="status_live">LIVE — RTL-SDR connected</string>
+    <string name="status_listening">Listening</string>
+    <string name="status_stopped">Stopped</string>
+</resources>
