@@ -114,9 +114,27 @@ is the only real test; name untested-on-real-phone steps as untested.
   fingerprint, APK 807,792 bytes, SHA-256
   5e06565e9973a20df6b7c853cc6648feb5c7735905f2b2f14834ec918bc047a7.
   Downloadable copy: `~/workspace/your_files/sdr-radio/sdr-radio.apk`.
-- RELEASE STILL NEEDED (browser work, parent agent): create GitHub repo
-  github.com/therondunn007/sdr-radio (public), push sources, publish release
-  v1.0 with the APK, then run `make_qr.py 1.0` and decode-verify the QR +
+- v1.1 (code 2): STARTUP-CRASH FIX. v1.0 crashed on launch on Theron's Fold 5
+  (Dec 10, 2026 ~00:58 CST, fresh install, no dongle): Android "app has a bug"
+  dialog. Crash report (Downloads/SdrRadio) confirmed the cause:
+  `IllegalArgumentException` at MainActivity.kt:295-298 — targetSdk 34 bans
+  creating a PendingIntent with FLAG_MUTABLE and an implicit Intent, and the
+  USB-permission Intent was implicit (action string only). Fix (MainActivity.kt:295-301):
+  make the Intent explicit with `.setPackage(packageName)` and KEEP FLAG_MUTABLE
+  (UsbManager.requestPermission must fill in EXTRA_DEVICE / EXTRA_PERMISSION_GRANTED
+  when sending the broadcast, so FLAG_IMMUTABLE is wrong here). This is the
+  Android 14 documented pattern for USB permission intents. Grep confirmed it
+  is the only PendingIntent in the codebase — no other implicit-Intent
+  PendingIntent-style call exists. Rebuilt Dec 10, 2026 ~07:02 CST: SIGNATURE OK,
+  same cert SHA-256 5ed343f441e1bb2bf43b6d1fce66ace75f7580a9af73240e0a669a46c55eb4d8
+  (keystore never regenerated), package com.therondunn007.sdr, versionCode 2,
+  versionName 1.1, sdkVersion 26, targetSdk 34, APK 807,792 bytes, SHA-256
+  ea346ef43e16e32b0081a2ae0508e3600ccaddcb3d27973634a1d40bab554668. JVM suite
+  re-run after the fix: 80/80 PASS, 0 FAIL. Downloadable copy updated:
+  `~/workspace/your_files/sdr-radio/sdr-radio.apk`.
+- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.1
+  (NOT v1.0 — v1.0 crashes on launch) on github.com/therondunn007/sdr-radio
+  with the v1.1 APK, then run `make_qr.py 1.1` and decode-verify the QR +
   share card against the release URL. `gh` CLI exists but is NOT
   authenticated — do not attempt a CLI release without auth.
 - UNTESTED ON REAL HARDWARE (no dongle/phone/emulator here): driver register
