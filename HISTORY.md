@@ -486,3 +486,139 @@ is the only real test; name untested-on-real-phone steps as untested.
   has no DC blocker — a constant frequency offset becomes a DC offset
   in the demodulated output. Minor; revisit only if live FM audio
   sounds off.
+- v1.7 (code 8): MODE-BUTTON OVERLAP FIX + PRESETS MENU + ZOOM ANCHORING
+  + VERTICAL-SCROLL FIX + DEMO FM STATION RUNAWAY FIX.
+  Theron's v1.6 test (Dec 10, 2026 ~07:23 CST): "It works for the
+  presets but not the mode" — the v1.6 overlap fix worked via
+  PRESETS but NOT via the MODE button; tapping mode still left two
+  audio sources playing. Three more requests arrived the same
+  morning and were folded into v1.7: a presets menu (add/delete,
+  any band), zoom anchoring on the tuned frequency, and vertical
+  scrolling never changing the frequency. A fifth bug arrived
+  ~07:31 CST: the big yellow bar (demo FM station) could never be
+  tuned to — every tap made it jump 250 kHz further left.
+  ROOT CAUSES (all found by code tracing, not by guessing):
+  (1) MODE BUTTON: the router's category was frequency-only, and
+  setMode() never retuned, so tapping FM while tuned to 121.5 MHz
+  left the frequency — and therefore the category — unchanged; the
+  router saw NO_CHANGE and the ATC clips kept playing under the FM
+  demodulator. Presets worked because applyPreset() retunes. The
+  v1.6 "call the decider from setMode" change could not help: it
+  re-decided with identical inputs. A second hole: the NO_CHANGE
+  path never re-asserted demoDemodMuted, so a stale unmuted demod
+  could sound under the clips.
+  FIX — three parts, all in the same invariant (after any mode tap,
+  exactly one source sounds, matching the new mode): (a) the mode
+  button is now a band switch like a preset — setMode() retunes to
+  the mode's home frequency (AM 121.5 MHz / FM 98.1 MHz) when the
+  tuned frequency is outside the new mode's bands (AM: airband +
+  shortwave; FM: broadcast + NOAA + 2m/70cm), through the normal
+  setTunedFrequency path, so the router re-decides exactly like a
+  preset does; (b) the category is now mode first, then frequency
+  (DemoAtcClips.categoryForMode): FM mode on an airband frequency
+  plays FM music, not ATC clips (the demodulator is FM); ADS-B mode
+  is always silent; AM mode keeps the v1.5 frequency mapping, so
+  the drag behaviour Theron confirmed working is unchanged. One
+  shared audioCategory() feeds the router, the clip player and the
+  "Now playing" line, so they can never disagree. (c) the
+  demod-mute / tone state is re-asserted from the decided source
+  on EVERY applyDemoAudioDecision() call, even NO_CHANGE, so no
+  path can leave the demod unmuted under clips/TTS.
+  (2) PRESETS MENU: a "Presets… — my saved presets" button under
+  the preset chips opens a dialog listing the built-ins (same
+  definition as the chips — one list, never out of sync) plus the
+  user's own presets. Tapping any row tunes through applyPreset
+  (frequency + mode together, so the audio fix applies). "Add
+  current" saves the tuned frequency + mode, named in a small
+  dialog defaulting to "118.100 AM" (editable). Any band works —
+  airband, FM, NOAA, ham, shortwave, any tunable frequency. Each
+  user preset has a × to delete it; built-ins cannot be deleted.
+  Persisted in SharedPreferences (KEY_USER_PRESETS) as one
+  "name|freqHz|modeName" line per preset, so they survive
+  restarts. Pure model UserPresets.kt (encode/decode/add/delete/
+  default name); malformed persisted lines are skipped, never
+  crash the load. Small and simple: add, tap-to-tune, delete — no
+  rename, reorder, import/export.
+  (3) ZOOM ANCHORING: every zoom (pinch and +/- buttons, both
+  views) now keeps the TUNED frequency at the same on-screen
+  position (same fraction across the view) while the span changes.
+  If the tuned frequency is off-screen when a zoom starts, the
+  view re-centres on it first, then zooms around it. The pinch
+  focal point no longer pins the zoom (v1.3 behaviour) — the tuned
+  frequency is the anchor, so zooming can no longer drag the view
+  away from the frequency being listened to. Tap elsewhere still
+  retunes (focusOn); the three-tier follow rule is unchanged. All
+  in the shared ViewSpan.kt (anchoredCenterHz), so spectrum and
+  waterfall stay in sync. Found while testing: the anchored centre
+  must be computed BEFORE the zoom factor changes (the fraction is
+  measured on the OLD span) — the first build failed 3 checks on
+  exactly that and was fixed.
+  (4) VERTICAL SCROLL: two leaks stacked — the views tuned on
+  ACTION_DOWN (so even the finger landing retuned) and every
+  ACTION_MOVE tuned on the x position regardless of direction (so
+  a mostly-vertical drag jittered the frequency). Fix: the tap
+  tune is deferred to a clean ACTION_UP; a drag only tunes once
+  GestureClassify says it is clearly horizontal (horizontal
+  movement past the touch slop AND dominating vertical movement);
+  a mostly-vertical gesture is handed to the parent ScrollView and
+  never touches the frequency (ties go to scroll). The DOWN no
+  longer disallows parent interception; a pinch claims the gesture
+  in onScaleBegin instead. Tap-to-tune, long-press quick tune &
+  zoom (now tunes in the long-press runnable, since the DOWN no
+  longer does), double-tap reset, chevron re-centre and horizontal
+  drag tuning are all unchanged. Applied identically to spectrum
+  and waterfall.
+  (5) DEMO FM STATION RUNAWAY: the v1.5 250 kHz grid fixed the
+  spike-moving problem inside one block but not across a block
+  boundary — the FM station sits at anchor -200 kHz, and tapping
+  it sets the centre to anchor -200 kHz, which is in the block
+  below, so the anchor dropped 250 kHz and the station jumped
+  250 kHz further left on every tap. Fix: the anchor is now
+  FROZEN for the session (DemoIqSource.anchorFor) and only
+  re-anchors when the centre goes more than half a span away from
+  it (a genuinely new part of the band). Tapping any station moves
+  the centre by at most ~200 kHz — far inside half a span — so
+  the station never moves under the tap; repeated taps converge.
+  The AM carrier and tone keep working as before. Live mode is
+  unaffected (real signals are already absolute).
+  JVM suite: 250 + 84 new v1.7 checks (mode-first category +
+  home frequencies + band membership + mode-switch transitions
+  + rapid toggles + preset switches; user-preset encode/decode/
+  add/delete/default names; zoom anchoring at Narrow + Wide,
+  off-screen re-centre, pinch, tap-still-moves; gesture
+  classification; anchor freeze/re-anchor at both spans).
+  JVM suite re-run after the changes: 334/334 PASS (was 250; +84
+  v1.7 checks). §11 pinch/zoomOut tests updated to the new
+  anchored semantics (the v1.3 focal-pinning test was replaced,
+  not left failing).
+  Built Dec 10, 2026 ~07:49 CST: SIGNATURE OK, same cert SHA-256
+  5ed343f441e1bb2bf43b6d1fce66ace75f7580a9af73240e0a669a46c55eb4d8
+  (keystore never regenerated), package com.therondunn007.sdr, versionCode 8,
+  versionName 1.7, sdkVersion 26, targetSdk 34, APK 6,383,454 bytes, SHA-256 904b083719740060d571c17a580bc19a95327b3b4e88387c1fcd9d3a7899d574.
+  Downloadable copies updated:
+  `~/workspace/your_files/sdr-radio/sdr-radio.apk` and
+  `~/workspace/goals/sdr-receive-app/files/sdr-radio/sdr-radio.apk`
+  (hashes match the build).
+- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.7
+  on github.com/therondunn007/sdr-radio with the v1.7 APK, then run
+  `make_qr.py 1.7` and decode-verify the QR + share card against the
+  release URL. `gh` CLI exists but is NOT authenticated — do not attempt
+  a CLI release without auth.
+- UNTESTED ON REAL HARDWARE (no dongle/phone/emulator here): the v1.7
+  items themselves (Theron's phone is the test: mode-button AM<->FM
+  leaves exactly one source sounding and matching the new mode;
+  presets menu add/tap/delete + persistence across restarts; zoom
+  keeps the tuned frequency put on both views; a vertical scroll
+  never changes the frequency; tapping the big yellow FM bar lands
+  on it and it stays there); driver register sequences, GPIO/band
+  routing, PLL lock, PPM sign, DF20/DF21 reception, preamble
+  thresholds on a live 1090 MHz signal, demo-mode rendering on the
+  Fold 5. The touch/gesture and zoom changes are verified by JVM
+  tests + code inspection, not by a live touch run. Theron's phone
+  + dongle is the only real test: demo mode first, then live.
+- KNOWN QUIRK (pre-existing, out of v1.7 scope): returning from the
+  radar screen forces the mode to AM (showScreen) without retuning,
+  so coming back from ADS-B while parked on an FM-band frequency
+  leaves FM audio playing in AM mode — the v1.5 drag behaviour, not
+  an overlap (exactly one source still sounds). Revisit only if he
+  reports it as wrong.
