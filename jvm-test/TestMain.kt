@@ -483,13 +483,13 @@ fun main() {
     // resetZoom returns to full span.
     sp2.resetZoom()
     check("resetZoom returns to 1x full span", sp2.zoomFactor == 1f && sp2.viewSpanHz() == 1_024_000L && sp2.zoomCenterHz == 121_500_000L, "${sp2.zoomFactor} ${sp2.viewSpanHz()} ${sp2.zoomCenterHz}")
-    // zoomIn / zoomOut steps.
+    // zoomIn / zoomOut steps (v1.7: anchored on the tuned freq).
     val sp3 = freshSpan()
     sp3.zoomIn(121_500_000L)
     check("zoomIn steps to 2x", sp3.zoomFactor == 2f, sp3.zoomFactor.toString())
-    sp3.zoomOut()
+    sp3.zoomOut(121_500_000L)
     check("zoomOut steps back to 1x", sp3.zoomFactor == 1f, sp3.zoomFactor.toString())
-    sp3.zoomOut()
+    sp3.zoomOut(121_500_000L)
     check("zoomOut at 1x stays at 1x", sp3.zoomFactor == 1f, sp3.zoomFactor.toString())
     // freqToX / xToFreq deliberately do NOT clamp: the views hide the
     // tuned marker with `if (tx in 0f..w)` and show the chevron instead,
@@ -509,12 +509,17 @@ fun main() {
     sp5.resetZoom()
     sp5.setView(121_700_000L, 1_024_000)
     check("setView at 1x recentres on the tuned freq", sp5.zoomCenterHz == 121_700_000L, sp5.zoomCenterHz.toString())
-    // Pinch pins the focal frequency under the finger.
+    // Pinch (v1.7): anchored on the TUNED frequency, not the focal
+    // point — the tuned frequency keeps its on-screen position.
+    // At 1x the tuned 121.5 MHz is at x=500 of 1000; a 2x pinch
+    // keeps it at x=500.
     val sp6 = freshSpan()
-    val focal = sp6.xToFreq(600f, 1000)
-    sp6.pinchTo(2f, focal, 600f, 1000)
+    sp6.pinchTo(2f, 121_500_000L)
     check("pinch zooms to 2x", sp6.zoomFactor == 2f, sp6.zoomFactor.toString())
-    check("pinch keeps focal freq under the finger", sp6.xToFreq(600f, 1000) == focal, "${sp6.xToFreq(600f, 1000)} vs $focal")
+    checkNear("pinch keeps tuned freq at the same screen x", sp6.freqToX(121_500_000L, 1000).toDouble(), 500.0, 0.5)
+    // Pinch out to 1x returns to the full span centred on the base.
+    sp6.pinchTo(0.5f, 121_500_000L)
+    check("pinch out returns to 1x full span", sp6.zoomFactor == 1f && sp6.zoomCenterHz == 121_500_000L, "${sp6.zoomFactor} ${sp6.zoomCenterHz}")
     // NUDGE: the view only moves when the tuned line nears the edge.
     val sp7 = freshSpan()
     sp7.zoomIn(121_500_000L)
@@ -735,6 +740,173 @@ fun main() {
     check("transition TTS->TTS cat change -> NO_CHANGE", r.transition(DemoAudioRouter.Source.TTS, DemoAudioRouter.Source.TTS, true) == DemoAudioRouter.Transition.NO_CHANGE)
     check("transition TONE->TONE cat change -> NO_CHANGE", r.transition(DemoAudioRouter.Source.TONE, DemoAudioRouter.Source.TONE, true) == DemoAudioRouter.Transition.NO_CHANGE)
     check("transition SILENT->SILENT -> NO_CHANGE", r.transition(DemoAudioRouter.Source.SILENT, DemoAudioRouter.Source.SILENT, false) == DemoAudioRouter.Transition.NO_CHANGE)
+
+    // ---------- 18. Mode-button audio fix: mode-first category (v1.7) ----------
+    // Theron (Dec 10, 2026 ~07:23 CST): the v1.6 fix worked for
+    // PRESETS but NOT for the MODE button — tapping mode still left
+    // two audio sources playing. Root cause: the category was
+    // frequency-only, and setMode never retuned, so a mode tap left
+    // the frequency (and the category) unchanged and the router saw
+    // NO_CHANGE. The category is now mode first, then frequency,
+    // and setMode retunes to the mode's home frequency when the
+    // tuned frequency is outside the mode's bands.
+    check("mode FM + 121.5 -> FM (not ATC)", DemoAtcClips.categoryForMode("FM", 121500000L) == DemoAtcClips.Category.FM)
+    check("mode AM + 121.5 -> GENERAL (frequency mapping)", DemoAtcClips.categoryForMode("AM", 121500000L) == DemoAtcClips.Category.GENERAL)
+    check("mode FM + 98.1 -> FM", DemoAtcClips.categoryForMode("FM", 98100000L) == DemoAtcClips.Category.FM)
+    check("mode FM + NOAA 162.55 -> NOAA", DemoAtcClips.categoryForMode("FM", 162550000L) == DemoAtcClips.Category.NOAA)
+    check("mode FM + 2m 146.52 -> HAM", DemoAtcClips.categoryForMode("FM", 146520000L) == DemoAtcClips.Category.HAM)
+    check("mode FM + tower 118.95 -> FM (FM demod owns it)", DemoAtcClips.categoryForMode("FM", 118950000L) == DemoAtcClips.Category.FM)
+    check("mode AM + tower 118.95 -> TOWER", DemoAtcClips.categoryForMode("AM", 118950000L) == DemoAtcClips.Category.TOWER)
+    check("mode AM + FM 98.1 -> FM (v1.5 drag behaviour kept)", DemoAtcClips.categoryForMode("AM", 98100000L) == DemoAtcClips.Category.FM)
+    check("mode ADSB + 1090 -> NONE (silent)", DemoAtcClips.categoryForMode("ADSB", 1090000000L) == DemoAtcClips.Category.NONE)
+    check("mode ADSB + 121.5 -> NONE (silent)", DemoAtcClips.categoryForMode("ADSB", 121500000L) == DemoAtcClips.Category.NONE)
+    check("home FM = 98.1", DemoAtcClips.homeFrequencyHz("FM") == 98100000L)
+    check("home AM = 121.5", DemoAtcClips.homeFrequencyHz("AM") == 121500000L)
+    check("AM band: 121.5 in", DemoAtcClips.isFrequencyInModeBands("AM", 121500000L))
+    check("AM band: 98.1 out", !DemoAtcClips.isFrequencyInModeBands("AM", 98100000L))
+    check("AM band: shortwave 10 MHz in", DemoAtcClips.isFrequencyInModeBands("AM", 10000000L))
+    check("FM band: 98.1 in", DemoAtcClips.isFrequencyInModeBands("FM", 98100000L))
+    check("FM band: NOAA 162.55 in", DemoAtcClips.isFrequencyInModeBands("FM", 162550000L))
+    check("FM band: 2m 146.52 in", DemoAtcClips.isFrequencyInModeBands("FM", 146520000L))
+    check("FM band: 70cm 446.0 in", DemoAtcClips.isFrequencyInModeBands("FM", 446000000L))
+    check("FM band: 121.5 out", !DemoAtcClips.isFrequencyInModeBands("FM", 121500000L))
+    check("FM band: shortwave 10 MHz out", !DemoAtcClips.isFrequencyInModeBands("FM", 10000000L))
+    check("ADSB band: 1090 out (no voice band)", !DemoAtcClips.isFrequencyInModeBands("ADSB", 1090000000L))
+    // The reported bug, at the router level: AM/121.5 (GENERAL) ->
+    // tap FM with the frequency UNCHANGED -> category FM, so the
+    // router retunes the clips (one source switches, never two).
+    val catAm1215 = DemoAtcClips.categoryForMode("AM", 121500000L)
+    val catFm1215 = DemoAtcClips.categoryForMode("FM", 121500000L)
+    val catFm981 = DemoAtcClips.categoryForMode("FM", 98100000L)
+    val catAmHome = DemoAtcClips.categoryForMode("AM", DemoAtcClips.homeFrequencyHz("AM"))
+    check("mode switch AM->FM unchanged freq changes category", catAm1215 != catFm1215 && catFm1215 == DemoAtcClips.Category.FM)
+    check("mode switch AM->FM unchanged freq -> RETUNE_CLIPS", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.CLIPS, catAm1215 != catFm1215) == DemoAudioRouter.Transition.RETUNE_CLIPS)
+    check("mode switch FM->AM in-band -> RETUNE_CLIPS", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.CLIPS, catFm1215 != catAm1215) == DemoAudioRouter.Transition.RETUNE_CLIPS)
+    // FM/98.1 -> tap AM: the mode button retunes to the AM home
+    // frequency 121.5, whose category is GENERAL -> RETUNE_CLIPS.
+    check("mode switch FM->AM retunes home, category changes", catFm981 != catAmHome)
+    check("mode switch FM->AM -> RETUNE_CLIPS", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.CLIPS, catFm981 != catAmHome) == DemoAudioRouter.Transition.RETUNE_CLIPS)
+    // Rapid mode toggles never stack: every decision in the toggle
+    // sequence is the same single source (CLIPS).
+    var toggleOk = true
+    val toggleCats = listOf(catAm1215, catFm1215, catAm1215, catFm1215, catFm981, catAmHome, catFm981)
+    for (c in toggleCats) {
+        if (r.decide(true, true, c, true, null) != DemoAudioRouter.Source.CLIPS) toggleOk = false
+    }
+    check("rapid mode toggles always decide CLIPS (stateless)", toggleOk)
+    // Preset switches still work as in v1.6 (frequency + mode together).
+    check("preset AM 121.5 -> FM 98.1 retunes clips", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.CLIPS, catAm1215 != catFm981) == DemoAudioRouter.Transition.RETUNE_CLIPS)
+    check("preset FM 98.1 -> AM 121.5 retunes clips", r.transition(DemoAudioRouter.Source.CLIPS, DemoAudioRouter.Source.CLIPS, catFm981 != catAm1215) == DemoAudioRouter.Transition.RETUNE_CLIPS)
+
+    // ---------- 19. User presets: add / delete / persist (v1.7) ----------
+    val up1 = UserPresets.UserPreset("118.100 AM", 118100000L, "AM")
+    val up2 = UserPresets.UserPreset("Home FM", 98100000L, "FM")
+    val up3 = UserPresets.UserPreset("NOAA", 162550000L, "FM")
+    val upEncoded = UserPresets.encode(listOf(up1, up2, up3))
+    check("presets encode/decode round-trips", UserPresets.decode(upEncoded) == listOf(up1, up2, up3), upEncoded)
+    check("presets decode empty -> empty", UserPresets.decode("") == emptyList<UserPresets.UserPreset>() && UserPresets.decode(null).isEmpty())
+    check("presets decode skips malformed lines", UserPresets.decode("bad line\n${UserPresets.encode(listOf(up1))}\n123|xx|AM\n1|2|XX") == listOf(up1))
+    check("presets add appends", UserPresets.add(listOf(up1), up2) == listOf(up1, up2))
+    check("presets add same freq+mode replaces name", UserPresets.add(listOf(up1), UserPresets.UserPreset("Tower", 118100000L, "AM")) == listOf(UserPresets.UserPreset("Tower", 118100000L, "AM")))
+    check("presets add same freq different mode keeps both", UserPresets.add(listOf(up1), UserPresets.UserPreset("118.100 FM", 118100000L, "FM")).size == 2)
+    check("presets delete removes by index", UserPresets.delete(listOf(up1, up2, up3), 1) == listOf(up1, up3))
+    check("presets delete out of range is a no-op", UserPresets.delete(listOf(up1), 5) == listOf(up1))
+    check("presets default name AM", UserPresets.defaultName(118100000L, "AM") == "118.100 AM", UserPresets.defaultName(118100000L, "AM"))
+    check("presets default name FM", UserPresets.defaultName(98100000L, "FM") == "98.100 FM")
+    check("presets default name ADS-B", UserPresets.defaultName(1090000000L, "ADSB") == "1090.000 ADS-B")
+    check("presets sanitize strips separators", UserPresets.sanitizeName("a|b\nc") == "a/b c")
+    check("presets mode label ADS-B", UserPresets.modeLabel("ADSB") == "ADS-B" && UserPresets.modeLabel("AM") == "AM")
+
+    // ---------- 20. Zoom anchoring: tuned freq stays put (v1.7) ----------
+    // Tuned 121.55 MHz sits at 40.2% across a 2x view centred on
+    // 121.6 MHz; zooming in/out keeps it at 40.2%.
+    val za = freshSpan()
+    za.focusOn(121_600_000L) // 2x, centre 121.6M, span 512 kHz
+    za.setView(121_550_000L, 1_024_000) // base moves, zoom centre stays
+    checkNear("zoom anchor: tuned freq at 40.2% before zoom", za.freqToX(121_550_000L, 1000).toDouble(), 402.34, 0.5)
+    za.zoomIn(121_550_000L) // 4x
+    check("zoomIn steps to 4x", za.zoomFactor == 4f, za.zoomFactor.toString())
+    checkNear("zoomIn keeps tuned freq at the same screen x", za.freqToX(121_550_000L, 1000).toDouble(), 402.34, 0.5)
+    za.zoomOut(121_550_000L) // back to 2x
+    check("zoomOut steps back to 2x", za.zoomFactor == 2f, za.zoomFactor.toString())
+    checkNear("zoomOut keeps tuned freq at the same screen x", za.freqToX(121_550_000L, 1000).toDouble(), 402.34, 0.5)
+    za.zoomOut(121_550_000L) // back to 1x, centre = base (tuned) freq
+    check("zoomOut to 1x centres on the tuned freq", za.zoomFactor == 1f && za.zoomCenterHz == 121_550_000L, "${za.zoomFactor} ${za.zoomCenterHz}")
+    // Off-screen tuned frequency: zoom re-centres on it first.
+    val zb = freshSpan()
+    zb.focusOn(121_600_000L) // 2x, view 121.344–121.856 MHz
+    zb.zoomIn(121_870_000L) // tuned off-screen above -> re-centre, then zoom
+    check("zoomIn off-screen tuned freq re-centres", zb.zoomCenterHz == 121_870_000L && zb.zoomFactor == 4f, "${zb.zoomCenterHz} ${zb.zoomFactor}")
+    checkNear("zoomIn off-screen tuned freq ends at centre", zb.freqToX(121_870_000L, 1000).toDouble(), 500.0, 0.5)
+    zb.zoomOut(121_600_000L) // tuned off-screen below -> re-centre, then zoom
+    check("zoomOut off-screen tuned freq re-centres", zb.zoomCenterHz == 121_600_000L && zb.zoomFactor == 2f, "${zb.zoomCenterHz} ${zb.zoomFactor}")
+    checkNear("zoomOut off-screen tuned freq ends at centre", zb.freqToX(121_600_000L, 1000).toDouble(), 500.0, 0.5)
+    // Pinch keeps the tuned fraction even near the edge (121.5 MHz
+    // base, tuned 122.0 MHz at 98.8% across the 1x view).
+    val zc = freshSpan()
+    zc.pinchTo(2f, 122_000_000L)
+    check("pinch zooms to 2x", zc.zoomFactor == 2f, zc.zoomFactor.toString())
+    checkNear("pinch keeps tuned freq at the same screen x", zc.freqToX(122_000_000L, 1000).toDouble(), 988.28, 0.5)
+    // Tap elsewhere still moves the tuned frequency (focusOn).
+    val zd = freshSpan()
+    zd.zoomIn(121_500_000L) // 2x centred on 121.5 MHz
+    zd.focusOn(121_700_000L) // tap elsewhere: halves again, centres on the tap
+    check("tap-to-focus still moves the tuned freq", zd.zoomCenterHz == 121_700_000L && zd.zoomFactor == 4f, "${zd.zoomCenterHz} ${zd.zoomFactor}")
+    // Wide span (2.4 MHz): same anchoring at the other sample rate.
+    val zw = ViewSpan()
+    zw.setView(98_100_000L, 2_400_000)
+    zw.focusOn(98_200_000L) // 2x, centre 98.2 MHz, span 1.2 MHz
+    zw.zoomIn(98_100_000L) // 4x; tuned 98.1 MHz at 41.7% before and after
+    checkNear("zoomIn (Wide) keeps tuned freq fraction", zw.freqToX(98_100_000L, 1000).toDouble(), 416.67, 0.5)
+
+    // ---------- 21. Tune-vs-scroll gesture classification (v1.7) ----------
+    // Theron (Dec 10, 2026 ~07:31 CST): scrolling up and down the
+    // radio screen sometimes accidentally changed the frequency.
+    // A drag only tunes once it is clearly horizontal past the
+    // touch slop; a mostly-vertical gesture is a scroll.
+    val gc = GestureClassify
+    check("gesture no movement -> UNDECIDED", gc.classify(0f, 0f, 16f) == GestureClassify.DragKind.UNDECIDED)
+    check("gesture below slop -> UNDECIDED", gc.classify(5f, 5f, 16f) == GestureClassify.DragKind.UNDECIDED)
+    check("gesture exactly at slop -> UNDECIDED", gc.classify(16f, 5f, 16f) == GestureClassify.DragKind.UNDECIDED)
+    check("gesture horizontal past slop -> TUNE", gc.classify(30f, 5f, 16f) == GestureClassify.DragKind.TUNE)
+    check("gesture horizontal left -> TUNE", gc.classify(-30f, 5f, 16f) == GestureClassify.DragKind.TUNE)
+    check("gesture vertical past slop -> SCROLL", gc.classify(5f, 30f, 16f) == GestureClassify.DragKind.SCROLL)
+    check("gesture vertical up -> SCROLL", gc.classify(5f, -30f, 16f) == GestureClassify.DragKind.SCROLL)
+    check("gesture 45-degree tie -> SCROLL (never tune on ambiguous)", gc.classify(20f, 20f, 16f) == GestureClassify.DragKind.SCROLL)
+    check("gesture mostly horizontal with vertical wobble -> TUNE", gc.classify(40f, 15f, 16f) == GestureClassify.DragKind.TUNE)
+    check("gesture mostly vertical with horizontal wobble -> SCROLL", gc.classify(15f, 40f, 16f) == GestureClassify.DragKind.SCROLL)
+
+    // ---------- 22. Demo scene anchor freeze (v1.7) ----------
+    // Theron (Dec 10, 2026 ~07:31 CST): the big yellow bar (FM
+    // station, anchor -200 kHz) could never be tuned to — every tap
+    // dropped the 250 kHz grid anchor a block and the station jumped
+    // 250 kHz further left. The anchor is now frozen for the session
+    // and only re-anchors when the centre goes more than half a span
+    // away, so tapping any station tunes to it and it stays there.
+    check("reanchor: same centre -> false", !DemoIqSource.shouldReanchor(121500000L, 121500000L, 1024000L))
+    check("reanchor: 200 kHz away (Narrow) -> false", !DemoIqSource.shouldReanchor(121500000L, 121300000L, 1024000L))
+    check("reanchor: 250 kHz away (Narrow) -> false", !DemoIqSource.shouldReanchor(121500000L, 121750000L, 1024000L))
+    check("reanchor: 1 MHz away (Narrow) -> true", DemoIqSource.shouldReanchor(121500000L, 122500000L, 1024000L))
+    check("reanchor: 1 MHz away (Wide) -> false", !DemoIqSource.shouldReanchor(121500000L, 122500000L, 2400000L))
+    check("reanchor: 1.3 MHz away (Wide) -> true", DemoIqSource.shouldReanchor(121500000L, 122800000L, 2400000L))
+    val dsrc = DemoIqSource(1_024_000, 121_500_000L)
+    val da1 = dsrc.anchorFor(121_500_000L, 1_024_000)
+    check("freeze: first anchor is the grid point", da1 == 121_500_000L, da1.toString())
+    check("freeze: FM station at anchor -200 kHz", DemoIqSource.stationHzForAnchor(da1, DemoIqSource.FM_OFFSET_HZ) == 121_300_000L)
+    // Tap the FM station: centre moves to 121.3 MHz — the anchor
+    // must NOT move, so the station stays at 121.3 MHz.
+    val da2 = dsrc.anchorFor(121_300_000L, 1_024_000)
+    check("freeze: tapping the FM station does not move the anchor", da2 == 121_500_000L, da2.toString())
+    check("freeze: FM station still at 121.3 MHz after the retune", DemoIqSource.stationHzForAnchor(da2, DemoIqSource.FM_OFFSET_HZ) == 121_300_000L)
+    val da3 = dsrc.anchorFor(121_300_000L, 1_024_000)
+    check("freeze: repeated taps converge", da3 == 121_500_000L, da3.toString())
+    check("freeze: AM station still at 121.65 MHz", DemoIqSource.stationHzForAnchor(da2, DemoIqSource.AM_OFFSET_HZ) == 121_650_000L)
+    check("freeze: tone still at 121.54 MHz", DemoIqSource.stationHzForAnchor(da2, DemoIqSource.TONE_OFFSET_HZ) == 121_540_000L)
+    check("freeze: crossing a grid block does not move the anchor", dsrc.anchorFor(121_750_000L, 1_024_000) == 121_500_000L)
+    check("freeze: far retune re-anchors", dsrc.anchorFor(122_500_000L, 1_024_000) == 122_500_000L)
+    val dsrcW = DemoIqSource(2_400_000, 121_500_000L)
+    dsrcW.anchorFor(121_500_000L, 2_400_000)
+    check("freeze: wide span keeps the anchor 1 MHz away", dsrcW.anchorFor(122_500_000L, 2_400_000) == 121_500_000L)
 
     println()
     if (failures == 0) {
