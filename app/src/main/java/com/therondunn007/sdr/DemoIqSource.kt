@@ -35,6 +35,16 @@ class DemoIqSource(
 
     @Volatile
     private var running = false
+
+    /**
+     * v1.2: when false the AM carrier is unmodulated, so the demo test
+     * tone goes silent (the AM DC-blocker removes the bare carrier)
+     * while the simulated ATC voice speaks. True by default and
+     * whenever TTS is unavailable, so the tone is the fallback.
+     * Set only from the main thread; read by the generation thread.
+     */
+    @Volatile
+    var toneEnabled = true
     private var thread: Thread? = null
     private val stateLock = Any()
 
@@ -130,8 +140,11 @@ class DemoIqSource(
             val fmAmp = 0.45 * (0.75 + 0.25 * sin(twoPi * t / 23.0 + 0.7))
 
             // Narrow AM carrier at +150 kHz, 1 kHz tone, 80% modulation.
+            // v1.2: with toneEnabled=false the carrier is unmodulated
+            // (silent) while the simulated ATC voice speaks; the carrier
+            // itself stays visible on the waterfall.
             val amEnv = 0.32 * (0.8 + 0.2 * sin(twoPi * t / 17.0)) *
-                (1.0 + 0.8 * sin(twoPi * 1000.0 * t))
+                (if (toneEnabled) (1.0 + 0.8 * sin(twoPi * 1000.0 * t)) else 1.0)
             phaseAm += twoPi * AM_OFFSET_HZ / fs
             val amAmp = amEnv
 

@@ -30,6 +30,22 @@ class AircraftListView(context: Context) : LinearLayout(context) {
     private val density = context.resources.displayMetrics.density
     private val rows = ArrayList<Row>()
 
+    /** v1.2: ICAO of the row selected by a list tap (persistent until
+     * another row is picked or empty radar space is tapped). */
+    private var selectedIcao: String? = null
+
+    /** v1.2: mark one row selected (amber-tinted, like the radar highlight). */
+    fun setSelectedIcao(icao: String?) {
+        selectedIcao = icao
+        for (row in rows) {
+            val a = row.root.tag as? Aircraft
+            row.root.setBackgroundColor(
+                if (a != null && a.icao == icao) Color.rgb(0x3A, 0x2E, 0x00)
+                else Color.TRANSPARENT
+            )
+        }
+    }
+
     private class Row(val root: LinearLayout, val callsign: TextView, val alt: TextView, val dist: TextView)
 
     init {
@@ -102,6 +118,12 @@ class AircraftListView(context: Context) : LinearLayout(context) {
 
     private fun bindRow(row: Row, a: Aircraft, centerLat: Double, centerLon: Double) {
         row.root.tag = a
+        // v1.2: rows are reused across refreshes, so the selection
+        // background must be set on every bind, not just on tap.
+        row.root.setBackgroundColor(
+            if (a.icao == selectedIcao) Color.rgb(0x3A, 0x2E, 0x00)
+            else Color.TRANSPARENT
+        )
         row.callsign.text = a.callsign ?: a.icao
         row.alt.text = a.altFt?.let { "%,d ft".format(Locale.US, it) } ?: "—"
         val lat = a.lat

@@ -147,6 +147,8 @@ class MainActivity : Activity() {
     private var gpsListener: LocationListener? = null
     private var gpsRetryButton: Button? = null
     private var highlightedIcao: String? = null
+    /** v1.2: the currently open aircraft detail dialog, if any. */
+    private var detailDialog: AlertDialog? = null
     private var wasPaused = false
     private var finePendingHz: Long? = null
     private var scanDwellUntilMs = 0L
@@ -184,6 +186,8 @@ class MainActivity : Activity() {
     private val voiceQueue = ArrayBlockingQueue<ByteArray>(16)
     private val adsbQueue = ArrayBlockingQueue<ByteArray>(16)
     private lateinit var demoVoiceSource: DemoIqSource
+    /** v1.2: simulated ATC voice (TextToSpeech) for demo mode only. */
+    private lateinit var demoAtcVoice: DemoAtcVoice
     private lateinit var adsbDecoder: AdsbDecoder
     private lateinit var tracker: AircraftTracker
     private lateinit var amDemod: AmDemodulator
@@ -289,6 +293,23 @@ class MainActivity : Activity() {
         adsbDecoder = AdsbDecoder()
         tracker = AircraftTracker(SdrConfig.HOME_LAT, SdrConfig.HOME_LON)
         demoVoiceSource = DemoIqSource(SdrConfig.RADIO_SAMPLE_RATE, tunedFreqHz)
+        // v1.2: simulated ATC voice for demo mode. It speaks only when the
+        // demo audio path is audible (audio on + above squelch) and uses
+        // the tracked aircrafts' callsigns where available. While it is
+        // available the demo test tone is suppressed; if TTS is missing
+        // the tone stays as the fallback.
+        demoAtcVoice = DemoAtcVoice(
+            context = this,
+            handler = mainHandler,
+            isAudible = { audioOn && centerPeakDb >= squelchDb },
+            callsigns = {
+                try { tracker.aircraft().mapNotNull { it.callsign } }
+                catch (_: Exception) { emptyList() }
+            },
+            onAvailabilityChanged = { available ->
+                try { demoVoiceSource.toneEnabled = !available } catch (_: Exception) { }
+            }
+        )
         amDemod = AmDemodulator(SdrConfig.RADIO_SAMPLE_RATE, 12000)
         rebuildFmDemod()
 
@@ -342,6 +363,9 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(radarRefresh)
         mainHandler.removeCallbacks(fineApplyRunnable)
         removeGpsUpdates()
+        // v1.2: silence the demo ATC voice while paused (it restarts
+        // from applyTopologyLocked on resume, if still in demo mode).
+        try { if (::demoAtcVoice.isInitialized) demoAtcVoice.stop() } catch (_: Exception) { }
         postControl {
             stopVoicePumpLocked()
             stopAdsbPumpLocked()
@@ -412,6 +436,8 @@ class MainActivity : Activity() {
             stopAudioPlayerLocked()
         } catch (_: Exception) {
         }
+        // v1.2: shut the demo ATC voice down cleanly.
+        try { if (::demoAtcVoice.isInitialized) demoAtcVoice.stop() } catch (_: Exception) { }
         super.onDestroy()
     }
 
@@ -828,16 +854,34 @@ class MainActivity : Activity() {
                 // M11: a radar tap highlights the target too.
                 try {
                     radarView.highlight(a.icao)
+                    aircraftListView.setSelectedIcao(a.icao)
                 } catch (_: Exception) {
                 }
                 highlightedIcao = a.icao
                 showAircraftDetail(a)
             }
+            // v1.2: tapping empty radar space clears the persistent
+            // selection (highlight + centre override + list row).
+            onEmptySpaceTapped = {
+                highlightedIcao = null
+                try {
+                    radarView.highlight(null)
+                    radarView.clearCenterOverride()
+                    aircraftListView.setSelectedIcao(null)
+                } catch (_: Exception) {
+                }
+            }
         }
         aircraftListView = AircraftListView(this).apply {
             onRowTapped = { a ->
-                // M11 two-way link: re-centre the radar on the target and
-                // highlight it, then open the same detail view as a radar tap.
+                // v1.2: a list tap SELECTS the aircraft — re-centre the
+                // radar on it and highlight it persistently. It does NOT
+                // open the detail view: the highlight (and the selected
+                // row) stay visible until another aircraft is picked or
+                // empty radar space is tapped. Tapping the highlighted
+                // aircraft on the radar opens the detail view. If a detail
+                // view is already open, close it and move the highlight.
+                try { detailDialog?.dismiss() } catch (_: Exception) { }
                 try {
                     val lat = a.lat
                     val lon = a.lon
@@ -845,10 +889,10 @@ class MainActivity : Activity() {
                         radarView.setCenterOverride(lat, lon)
                     }
                     radarView.highlight(a.icao)
+                    setSelectedIcao(a.icao)
                 } catch (_: Exception) {
                 }
                 highlightedIcao = a.icao
-                showAircraftDetail(a)
             }
         }
         radarContainer.addView(radarView)
@@ -1291,6 +1335,17 @@ class MainActivity : Activity() {
         }
         applyPipelineStateLocked()
         mainHandler.post { updateStatus() }
+        // v1.2: simulated ATC voice runs only while demo mode is active.
+        mainHandler.post { syncDemoVoice() }
+    }
+
+    /** v1.2: start the demo ATC voice in demo mode, stop it in live mode. */
+    private fun syncDemoVoice() {
+        try {
+            if (!::demoAtcVoice.isInitialized) return
+            if (demoModeActive) demoAtcVoice.start() else demoAtcVoice.stop()
+        } catch (_: Exception) {
+        }
     }
 
     /** Start/stop each pump to match the desired state; no-op if unchanged. */
@@ -1803,6 +1858,7 @@ class MainActivity : Activity() {
                 try {
                     radarView.highlight(null)
                     radarView.clearCenterOverride()
+                    aircraftListView.setSelectedIcao(null)
                 } catch (_: Exception) {
                 }
             }
@@ -1981,15 +2037,12 @@ class MainActivity : Activity() {
             .setView(scroll)
             .setPositiveButton("Close", null)
             .create()
-        // M11: closing the detail view clears the highlight and the
-        // list-tap centre override.
+        detailDialog = dialog
+        // v1.2: closing the detail view no longer clears the highlight or
+        // the centre override — the selection is persistent until another
+        // aircraft is picked or empty radar space is tapped.
         dialog.setOnDismissListener {
-            highlightedIcao = null
-            try {
-                radarView.highlight(null)
-                radarView.clearCenterOverride()
-            } catch (_: Exception) {
-            }
+            detailDialog = null
         }
         dialog.show()
         // The radar keeps updating underneath: the refresh runnable is not

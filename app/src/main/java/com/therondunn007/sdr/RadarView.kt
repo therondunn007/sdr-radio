@@ -35,6 +35,9 @@ class RadarView(context: Context) : View(context) {
 
     var onAircraftTapped: ((Aircraft) -> Unit)? = null
 
+    /** v1.2: invoked when the user taps radar space with no aircraft in it. */
+    var onEmptySpaceTapped: (() -> Unit)? = null
+
     private var aircraft: List<Aircraft> = emptyList()
     private var centerLat: Double = SdrConfig.HOME_LAT
     private var centerLon: Double = SdrConfig.HOME_LON
@@ -235,6 +238,11 @@ class RadarView(context: Context) : View(context) {
                 onAircraftTapped?.invoke(best.aircraft)
                 return true
             }
+            // v1.2: a tap on empty radar space clears the persistent
+            // selection (the activity's onEmptySpaceTapped clears the
+            // highlight, the centre override and the list selection).
+            onEmptySpaceTapped?.invoke()
+            return true
         }
         // Return true on DOWN so we receive the matching UP.
         return event.action == MotionEvent.ACTION_DOWN || super.onTouchEvent(event)
