@@ -174,9 +174,77 @@ is the only real test; name untested-on-real-phone steps as untested.
   versionName 1.2, sdkVersion 26, targetSdk 34, APK 815,984 bytes, SHA-256
   9a42ccbbef2a06d3f97a58886d9e1ca42e43fe5689a003cdfd1affb4838d8f09.
   Downloadable copy updated: `~/workspace/your_files/sdr-radio/sdr-radio.apk`.
-- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.2
-  on github.com/therondunn007/sdr-radio with the v1.2 APK, then run
-  `make_qr.py 1.2` and decode-verify the QR + share card against the
+- v1.3 (code 4): TAP-TO-FOCUS + SHARED SPAN + WIDE SPAN OPTION + RESEARCH
+  REFINEMENTS. (1) Tap-to-focus on the waterfall AND the spectrum analyzer
+  (same gesture in both — Theron asked for the spectrum too): a single tap
+  focuses the view on the tapped frequency — the display centres on it,
+  the span halves around it (zoom 1x→2x→4x→8x→16x, capped at 16x), and the
+  tuned marker moves there. Fine-tune step controls then adjust from that
+  focused point; the view follows the tuned frequency per the three-tier
+  rule below so the marker never disappears off-screen. Drag still tunes
+  without changing zoom; pinch and the zoom buttons still work; double-tap
+  or the always-visible "Full span" button returns both views to the full
+  band span. (2) Shared span: new ViewSpan.kt holds one centre/span/zoom
+  state for BOTH views (assigned by MainActivity to SpectrumView and
+  WaterfallView); focusing/zooming in either updates the shared state so
+  the other shows the same focused region. The FFT data and waterfall
+  bitmap both still cover the FULL sample-rate span; the zoom window is
+  applied only at draw time, so signal ID labels, the frequency scale and
+  the tuned marker stay correct at every zoom level in both views.
+  (3) Research refinements (SDRangel/GQRX/CubicSDR/AetherSDR/RF Analyzer):
+  tap counts only if the finger moves <10 px and lifts within 300 ms
+  (a drag never triggers a focus jump); pinch-zoom is anchored under the
+  fingers (the frequency under the pinch point stays fixed — ViewSpan
+  centre = focalFreq + span*(0.5 − fx/width)); +/- buttons zoom around
+  the tuned frequency; three-tier follow rule — step/drag tuning only
+  NUDGEs the view when the tuned line gets within 12% of the edge, a tap
+  jump RECENTREs only if the target is off-screen or within 18% of an
+  edge, a typed frequency / preset / bookmark / ATC jump HARD-CENTREs;
+  an off-screen tuned frequency shows a tappable ◀ / ▶ chevron at the
+  edge that hard-centres on it; long-press on empty space is Quick tune
+  & zoom (jump-tune there and zoom in one gesture). (4) Span option: a
+  "Span" button under the zoom row cycles Narrow 1.0 MHz (1.024 MSPS,
+  default — current behaviour unchanged) ↔ Wide 2.4 MHz (2.4 MSPS, the
+  RTL-SDR's stable maximum; 3.2 MSPS is NOT used, it drops samples).
+  Persisted in prefs (KEY_SPAN_HZ) and restored on launch. Plumbing:
+  radioSpanHz replaces the fixed RADIO_SAMPLE_RATE in the voice path —
+  driver setSampleRateHz, DemoIqSource rate, AM + FM demodulator rebuilds
+  (new rebuildAmDemod mirroring rebuildFmDemod), FFT bin width,
+  spectrum/signal-ID input rates, and the shared span base; a span switch
+  rebuilds both demodulators and restarts a running voice stream via
+  postControl (stopVoicePumpLocked + startVoicePumpLocked). ADS-B is
+  untouched — it always runs at its own 2.4 MSPS. Note: no driver change
+  was needed — RtlSdrDriver.setSampleRateHzInternal ALREADY calls
+  tunerSetBw(hz) with the actual rate, so the tuner IF filter tracks the
+  stream rate (voice span or ADS-B 2.4 MSPS). JVM suite: 94 + 29 new ViewSpan checks (setView
+  base-only semantics, focus halving + 16x cap, resetZoom, zoom steps,
+  xToFreq/freqToX round-trip + unclamped-extrapolation contract, setView recentre at 1x, pinch
+  focal pinning, NUDGE/RECENTRE_IF_EDGE/HARD_CENTRE behaviour,
+  offScreenDirection, onChanged firing). The suite caught one real design
+  question during development: freqToX/xToFreq do NOT clamp (the views
+  hide the tuned marker with `if (tx in 0f..w)` and show the chevron
+  instead, and a drag off the view edge keeps tuning) — the four
+  clamping checks were corrected to assert the extrapolation contract.
+  NOT built in v1.3 (follow-up recommendations): drag-a-rectangle-to-zoom
+  as a primary gesture, palette changes, peak-hold, A/B markers.
+  v1.4 follow-up (Theron's Dec 10, 2026 ~04:58 CST request, NOT in this
+  build): real ATC chatter in demo mode matched to the tuned frequency's
+  label — LiveATC streams are blocked by their terms (no third-party
+  products / no dedicated app without consent), so the plan is bundled
+  Freesound clips under CC0/CC-BY (tagged by facility: Tower/Approach/
+  Center), crediting CC-BY authors in-app, keeping the LiveATC link
+  button + TTS fallback.
+  Built Dec 10, 2026 ~05:07 CST: SIGNATURE OK, same cert SHA-256
+  5ed343f441e1bb2bf43b6d1fce66ace75f7580a9af73240e0a669a46c55eb4d8
+  (keystore never regenerated), package com.therondunn007.sdr, versionCode 4,
+  versionName 1.3, sdkVersion 26, targetSdk 34, APK 824,176 bytes, SHA-256
+  6315a6325d617e2fd39ecf961acce0733f532f463541899b53450dfbde2682a3.
+  JVM suite re-run after the changes: 123/123 PASS (was 94; +29 ViewSpan
+  checks). Downloadable copy updated:
+  `~/workspace/your_files/sdr-radio/sdr-radio.apk` (hash matches the build).
+- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.3
+  on github.com/therondunn007/sdr-radio with the v1.3 APK, then run
+  `make_qr.py 1.3` and decode-verify the QR + share card against the
   release URL. `gh` CLI exists but is NOT authenticated — do not attempt
   a CLI release without auth.
 - UNTESTED ON REAL HARDWARE (no dongle/phone/emulator here): driver register
