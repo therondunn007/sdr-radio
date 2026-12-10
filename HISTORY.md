@@ -242,9 +242,66 @@ is the only real test; name untested-on-real-phone steps as untested.
   JVM suite re-run after the changes: 123/123 PASS (was 94; +29 ViewSpan
   checks). Downloadable copy updated:
   `~/workspace/your_files/sdr-radio/sdr-radio.apk` (hash matches the build).
-- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.3
-  on github.com/therondunn007/sdr-radio with the v1.3 APK, then run
-  `make_qr.py 1.3` and decode-verify the QR + share card against the
+- v1.4 (code 5): REAL ATC CHATTER CLIPS IN DEMO MODE (matched to the
+  tuned frequency's label) + LIVEATC LINK BUTTON. Theron's Dec 10, 2026
+  ~04:58 CST request: actual chatter, not just the TTS voice, matched to
+  the bands/labels. (1) Eight real ATC recordings from Freesound,
+  bundled as res/raw MP3s (2,040,256 bytes total, verified valid MP3s
+  with real audio, not silence — volumedetect mean -13 to -25 dB):
+  Tower — atc_tower_1..4 (James UK tower clips atc3/atc6/atc7/atc9,
+  3.9/6.9/13.9/10.0 s, CC0) + atc_airband; Approach — atc_approach_1
+  (KBOS Boston Approach Final, trimmed to first 75 s, CC-BY 4.0) +
+  atc_approach_2 (Brisbane North Approach, trimmed to first 75 s,
+  CC-BY 4.0); Center/General — atc_airband ("Airband chatter",
+  63 s, recorded on an RTL-SDR, CC0) + atc_general_1 (Vancouver Intl
+  ATC, trimmed to first 60 s, CC-BY 3.0). Licenses verified from the
+  Freesound pages (publicdomain/zero/1.0 for the CC0 clips;
+  licenses/by/4.0 for KBOS/Brisbane; licenses/by/3.0 for Vancouver).
+  Wikimedia/Internet Archive ATC files were NOT used — mostly
+  crash/emergency recordings, unsuitable for demo chatter. (2) New pure
+  DemoAtcClips.kt maps tuned frequency -> clip category via
+  AtcLookup.kindForFrequencyHz (new: exact match on the bundled airport
+  + ARTCC frequencies; null when unknown or ambiguous — e.g. 120.700
+  MHz is Daytona Tower AND Charleston Approach, so it falls back to
+  General rather than guessing; a frequency shared by several airports
+  of the SAME kind still returns that kind). Category is re-read before
+  every clip, so retuning switches the chatter; clips round-robin
+  within a category. (3) New DemoAtcClipPlayer.kt (MediaPlayer) plays
+  one clip at a time with a 2–6 s pause between transmissions, only
+  when audio is on and the signal is above squelch (same gating as
+  the TTS voice). A clip that fails to load/play is skipped for the
+  session; if every clip in the category fails it reports unavailable
+  and MainActivity falls back to the TTS voice, then the test tone.
+  Clips play first and suppress TTS + tone while playing; TTS starts
+  only on clip failure, so the two never speak over each other.
+  Stops on pause/destroy and when leaving demo mode; live mode
+  untouched, no network (bundled MP3s only). Clips play on the media
+  stream; the SDR demod audio stays on its AudioTrack path. (4) "Listen
+  on LiveATC" button under the Audio/Record/Mode row, with credit line
+  "Audio via LiveATC.net". It opens liveatc.net in the browser — that
+  airport's feed page (liveatc.net/search/?icao=Kxxx, verified URL
+  pattern) when the tuned frequency is a single bundled airport's
+  facility frequency, else the feed index
+  (liveatc.net/feedindex.php). NO LiveATC stream URL is embedded or
+  played in the app: their terms forbid third-party use of their
+  streams in any third-party product. (5) CC-BY authors credited
+  in-app (credits line under the LiveATC button: digifishmusic,
+  -CASK-, 833-45) and here. JVM suite: 123 + 42 new v1.4 checks
+  (kind/airport lookup incl. ambiguity cases, category mapping, clip
+  lists, raw-name validity, LiveATC URLs incl. never-a-stream-URL).
+  Built Dec 10, 2026 ~05:21 CST: SIGNATURE OK, same cert SHA-256
+  5ed343f441e1bb2bf43b6d1fce66ace75f7580a9af73240e0a669a46c55eb4d8
+  (keystore never regenerated), package com.therondunn007.sdr, versionCode 5,
+  versionName 1.4, sdkVersion 26, targetSdk 34, APK 2,897,312 bytes, SHA-256
+  9b286bbc66d880b0e57073a29c052cd6e4796c41af1d8fb0202abad8402d14ce.
+  JVM suite re-run after the changes: 165/165 PASS (was 123; +42 v1.4
+  checks). Downloadable copies updated:
+  `~/workspace/your_files/sdr-radio/sdr-radio.apk` and
+  `~/workspace/goals/sdr-receive-app/files/sdr-radio/sdr-radio.apk`
+  (hashes match the build).
+- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.4
+  on github.com/therondunn007/sdr-radio with the v1.4 APK, then run
+  `make_qr.py 1.4` and decode-verify the QR + share card against the
   release URL. `gh` CLI exists but is NOT authenticated — do not attempt
   a CLI release without auth.
 - UNTESTED ON REAL HARDWARE (no dongle/phone/emulator here): driver register
