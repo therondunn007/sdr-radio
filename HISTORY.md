@@ -132,11 +132,53 @@ is the only real test; name untested-on-real-phone steps as untested.
   ea346ef43e16e32b0081a2ae0508e3600ccaddcb3d27973634a1d40bab554668. JVM suite
   re-run after the fix: 80/80 PASS, 0 FAIL. Downloadable copy updated:
   `~/workspace/your_files/sdr-radio/sdr-radio.apk`.
-- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.1
-  (NOT v1.0 — v1.0 crashes on launch) on github.com/therondunn007/sdr-radio
-  with the v1.1 APK, then run `make_qr.py 1.1` and decode-verify the QR +
-  share card against the release URL. `gh` CLI exists but is NOT
-  authenticated — do not attempt a CLI release without auth.
+- v1.1 CONFIRMED WORKING Dec 10, 2026 ~01:19 CST: launches on his Fold 5,
+  demo mode works, test tone heard. His feedback: (1) demo has a test tone
+  but NO simulated voice — wants simulated ATC voice in demo; (2) tapping a
+  list row highlights the aircraft on the radar too briefly before the info
+  screen pops up — wants the highlight to stay on the radar, with the detail
+  popup opening on tap of the aircraft. Fix is v1.2 (below).
+- v1.2 (code 3): LIST-TAP HIGHLIGHT + DEMO ATC VOICE. (1) List tap no
+  longer opens the detail view: MainActivity.kt onRowTapped now only
+  re-centres the radar and highlights the aircraft persistently
+  (RadarView.highlight + amber callsign label, which already survived
+  redraws; the problem was the dialog opening instantly and its dismiss
+  listener clearing the highlight). The tapped row also stays selected
+  (AircraftListView.setSelectedIcao, amber-tinted row). Tapping the
+  highlighted aircraft on the radar opens the detail view, as does
+  tapping any radar target directly. Closing the detail view no longer
+  clears the highlight or centre override (showAircraftDetail dismiss
+  listener now only clears the dialog ref, tracked in a detailDialog
+  field; a list tap while a detail is open dismisses it and moves the
+  highlight). The highlight clears only when another aircraft is picked,
+  the highlighted aircraft leaves the list, or empty radar space is
+  tapped (RadarView.onEmptySpaceTapped, new). (2) Demo voice: new
+  DemoAtcVoice.kt speaks scripted ATC transmissions via Android
+  TextToSpeech (US English, async init, 5–9 s cadence, skipped while
+  speaking or when audio is off / below squelch), built by the pure-Kotlin
+  AtcPhraseBook.kt from the simulated aircrafts' callsigns
+  ("DAL1234" -> "Delta 1 2 3 4", controller instructions + readbacks,
+  Atlanta/Jacksonville Center, Panama City Tower, Eglin/Tyndall Approach).
+  While TTS is available the demo test tone is suppressed
+  (DemoIqSource.toneEnabled=false leaves the AM carrier unmodulated but
+  visible on the waterfall); if TTS init/language/engine is missing the
+  tone stays as fallback and nothing crashes. TTS starts only in demo
+  mode (syncDemoVoice from applyTopologyLocked), stops on pause/destroy
+  and when leaving demo mode; live mode untouched, no network. JVM suite
+  re-run after the changes: 94/94 PASS (was 80; +14 AtcPhraseBook checks —
+  the suite caught two real bugs during development: a digit-table index
+  crash on GA callsigns with a tail letter, and word-vs-numeral callsign
+  spelling). Built Dec 10, 2026 ~07:27 CST: SIGNATURE OK, same cert
+  SHA-256 5ed343f441e1bb2bf43b6d1fce66ace75f7580a9af73240e0a669a46c55eb4d8
+  (keystore never regenerated), package com.therondunn007.sdr, versionCode 3,
+  versionName 1.2, sdkVersion 26, targetSdk 34, APK 815,984 bytes, SHA-256
+  9a42ccbbef2a06d3f97a58886d9e1ca42e43fe5689a003cdfd1affb4838d8f09.
+  Downloadable copy updated: `~/workspace/your_files/sdr-radio/sdr-radio.apk`.
+- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.2
+  on github.com/therondunn007/sdr-radio with the v1.2 APK, then run
+  `make_qr.py 1.2` and decode-verify the QR + share card against the
+  release URL. `gh` CLI exists but is NOT authenticated — do not attempt
+  a CLI release without auth.
 - UNTESTED ON REAL HARDWARE (no dongle/phone/emulator here): driver register
   sequences, GPIO/band routing, PLL lock, PPM sign, DF20/DF21 reception,
   preamble thresholds on a live 1090 MHz signal, demo-mode rendering on the
