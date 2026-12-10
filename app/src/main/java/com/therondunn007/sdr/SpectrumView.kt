@@ -5,14 +5,36 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import android.util.AttributeSet
 import android.util.TypedValue
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewConfiguration
 import java.util.Locale
+import kotlin.math.max
 
 /**
  * Live spectrum display: filled magnitude plot over the tuned band, with a
- * frequency axis and a marker line at the tuned (center) frequency.
+ * frequency axis and a marker line at the tuned frequency.
+ *
+ * The span state lives in the SHARED [ViewSpan] (same object as the
+ * waterfall below it), so focusing/zooming in either view shows the same
+ * region in the other. The FFT data covers the FULL sample-rate span; the
+ * current zoom window is applied only at draw time (the visible bin range
+ * is stretched across the width), so the frequency axis and the tuned
+ * marker are always computed from the same view span and stay correct at
+ * every zoom level.
+ *
+ * Touch (v1.3, identical to the waterfall): a tap focuses the view on the
+ * tapped frequency (span halves, centred on the tap) and tunes there; a
+ * drag tunes without changing zoom; pinch zooms with the focal frequency
+ * pinned under the fingers; a long-press is quick tune & zoom; a
+ * double-tap returns to the full span. A tap counts only if the finger
+ * moves less than 10 px and lifts within 300 ms. When the tuned frequency
+ * leaves the visible span, a tappable ◀ / ▶ chevron at the edge
+ * re-centres on it.
  *
  * Threading: [updateSpectrum] may be called from the DSP thread. It copies
  * the magnitudes and uses [postInvalidate], so no caller-side locking is
@@ -23,14 +45,81 @@ class SpectrumView @JvmOverloads constructor(
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
+    companion object {
+        /** A tap moves less than this (px) — more is a drag. */
+        private const val TAP_MAX_MOVE_PX = 10f
+        /** A tap lifts within this (ms) — longer is a drag / long-press. */
+        private const val TAP_MAX_DURATION_MS = 300L
+    }
+
     // dB window shown vertically. FFT magnitudes from Dsp are dBFS-ish, so
     // -110 dB is the floor and -10 dB is near full scale.
     private val dbMin = -110f
     private val dbMax = -10f
 
+    /** Called when the user taps/drags to retune. [Boolean] is true for a
+     *  tap-jump (re-centre if off-screen or near the edge) and false for a
+     *  drag (tune without re-centring). */
+    var onTuneRequested: ((Long, Boolean) -> Unit)? = null
+
+    /** Called when a tap (or long-press) is confirmed: focus on [Long]. */
+    var onFocusRequested: ((Long) -> Unit)? = null
+
+    /** Called on a double-tap: reset the shared span to full span. */
+    var onResetZoomRequested: (() -> Unit)? = null
+
+    /** Tuned frequency in Hz; set by the activity. The marker follows it. */
+    @Volatile var tunedFreqHz: Long = 0L
+
+    /**
+     * Shared span state with the waterfall. The activity assigns the same
+     * [ViewSpan] instance to both views; the default is only so the view
+     * works standalone.
+     */
+    var span: ViewSpan = ViewSpan()
+
     @Volatile private var mags: FloatArray? = null
-    @Volatile private var centerHz: Long = 0L
-    @Volatile private var sampleRateHz: Int = 0
+
+    // Tap / drag / long-press tracking — same model as WaterfallView.
+    private val doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout()
+    private val doubleTapSlop = ViewConfiguration.get(context).scaledDoubleTapSlop
+    private val longPressTimeout = ViewConfiguration.getLongPressTimeout()
+    private var downX = 0f
+    private var downY = 0f
+    private var downTimeMs = 0L
+    private var movedBeyondTap = false
+    private var lastTapUpTimeMs = 0L
+    private var lastTapX = 0f
+    private var lastTapY = 0f
+    private var suppressFocus = false
+    private var chevronTap = false
+    private var longPressFired = false
+    private var tapFreqHz = 0L
+    private val focusRunnable = Runnable { onFocusRequested?.invoke(tapFreqHz) }
+    private val longPressRunnable = Runnable {
+        if (!movedBeyondTap && !chevronTap) {
+            longPressFired = true
+            removeCallbacks(focusRunnable)
+            onFocusRequested?.invoke(tapFreqHz)
+        }
+    }
+
+    private val scaleDetector = ScaleGestureDetector(context, object :
+        ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            removeCallbacks(focusRunnable)
+            removeCallbacks(longPressRunnable)
+            return true
+        }
+
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            if (span.sampleRateHz <= 0 || width <= 0) return true
+            removeCallbacks(focusRunnable)
+            val focalFreq = span.xToFreq(detector.focusX, width)
+            span.pinchTo(detector.scaleFactor, focalFreq, detector.focusX, width)
+            return true
+        }
+    })
 
     private val bgPaint = Paint().apply { color = Color.parseColor("#0A1226") }
     private val gridPaint = Paint().apply {
@@ -62,6 +151,11 @@ class SpectrumView @JvmOverloads constructor(
         textSize = sp(11f)
         isFakeBoldText = true
     }
+    private val chevronPaint = Paint().apply {
+        color = Color.parseColor("#FFD166")
+        style = Paint.Style.FILL
+        isAntiAlias = true
+    }
 
     private fun sp(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v, resources.displayMetrics)
@@ -69,12 +163,115 @@ class SpectrumView @JvmOverloads constructor(
     private fun dp(v: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 
-    /** Push a fresh FFT magnitude frame. Safe to call from any thread. */
+    /**
+     * Push a fresh FFT magnitude frame. Safe to call from any thread.
+     * The magnitudes cover the FULL sample-rate span (see [Dsp]); the
+     * centre/rate arguments are accepted for the old call signature but
+     * the span itself is owned by the shared [ViewSpan], set by the
+     * activity on every retune — a late DSP frame must never move it.
+     */
     fun updateSpectrum(db: FloatArray, centerFreqHz: Long, sampleRateHz: Int) {
         mags = db.copyOf()
-        centerHz = centerFreqHz
-        this.sampleRateHz = sampleRateHz
         postInvalidate()
+    }
+
+    // ---- touch: tap focuses + tunes, drag tunes, pinch zooms,
+    //      long-press quick-tunes + zooms, chevron re-centres ----
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        if (scaleDetector.isInProgress) return true
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                removeCallbacks(focusRunnable)
+                removeCallbacks(longPressRunnable)
+                parent?.requestDisallowInterceptTouchEvent(true)
+                val now = event.eventTime
+                downX = event.x
+                downY = event.y
+                downTimeMs = now
+                movedBeyondTap = false
+                longPressFired = false
+                chevronTap = chevronRect()?.contains(event.x, event.y) == true
+                if (chevronTap) {
+                    suppressFocus = false
+                    return true
+                }
+                val isDoubleTap = now - lastTapUpTimeMs <= doubleTapTimeout &&
+                    kotlin.math.hypot(event.x - lastTapX, event.y - lastTapY) <= doubleTapSlop
+                suppressFocus = isDoubleTap
+                tapFreqHz = span.xToFreq(event.x, width)
+                tuneAt(event.x, jump = true)
+                if (isDoubleTap) onResetZoomRequested?.invoke()
+                else postDelayed(longPressRunnable, longPressTimeout.toLong())
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!movedBeyondTap &&
+                    kotlin.math.hypot(event.x - downX, event.y - downY) > TAP_MAX_MOVE_PX
+                ) {
+                    movedBeyondTap = true
+                    removeCallbacks(longPressRunnable)
+                    chevronTap = false
+                }
+                if (!chevronTap) tuneAt(event.x, jump = false)
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                removeCallbacks(longPressRunnable)
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    performClick()
+                    val liftedInTime = event.eventTime - downTimeMs <= TAP_MAX_DURATION_MS
+                    if (chevronTap) {
+                        if (!movedBeyondTap && liftedInTime) {
+                            span.followTuned(tunedFreqHz, FollowRule.HARD_CENTRE)
+                        }
+                    } else if (!movedBeyondTap && !longPressFired && liftedInTime) {
+                        lastTapUpTimeMs = event.eventTime
+                        lastTapX = event.x
+                        lastTapY = event.y
+                        if (!suppressFocus) {
+                            postDelayed(focusRunnable, doubleTapTimeout.toLong())
+                        }
+                    } else {
+                        lastTapUpTimeMs = 0L
+                    }
+                }
+                suppressFocus = false
+                chevronTap = false
+                longPressFired = false
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
+    private fun tuneAt(x: Float, jump: Boolean) {
+        if (span.sampleRateHz > 0 && width > 0) {
+            onTuneRequested?.invoke(span.xToFreq(x, width), jump)
+        }
+    }
+
+    /**
+     * Rect of the tappable re-centre chevron, or null when the tuned
+     * frequency is on-screen. The chevron sits at the edge the tuned
+     * frequency left through, vertically centred on the plot.
+     */
+    private fun chevronRect(): RectF? {
+        val dir = span.offScreenDirection(tunedFreqHz)
+        if (dir == 0 || span.sampleRateHz <= 0 || width <= 0 || height <= 0) return null
+        val size = dp(56f)
+        val axisH = dp(18f)
+        val plotH = height.toFloat() - axisH
+        val cy = plotH / 2f
+        val left = if (dir < 0) 0f else width.toFloat() - size
+        return RectF(left, cy - size / 2f, left + size, cy + size / 2f)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -95,22 +292,35 @@ class SpectrumView @JvmOverloads constructor(
         }
 
         val data = mags
-        if (data != null && data.size >= 2) {
+        val spanReady = span.sampleRateHz > 0 && span.baseCenterHz > 0
+        if (data != null && data.size >= 2 && spanReady) {
+            // Visible bin window of the full-span FFT data.
+            val baseLow = span.baseCenterHz - span.sampleRateHz / 2
+            val low = span.viewLowHz()
+            val viewSpan = span.viewSpanHz()
+            val n = data.size
+            val binFreq = { i: Int ->
+                baseLow + (i + 0.5) * span.sampleRateHz.toLong() / n
+            }
+            val i0 = ((low - baseLow).toFloat() / span.sampleRateHz.toFloat() * n)
+                .toInt().coerceIn(0, n - 1)
+            val i1 = (((low + viewSpan) - baseLow).toFloat() / span.sampleRateHz.toFloat() * n)
+                .toInt().coerceIn(0, n - 1)
+            val xOf = { i: Int -> (binFreq(i) - low).toFloat() / viewSpan.toFloat() * w }
             val path = Path()
             path.moveTo(0f, plotH)
-            for (i in data.indices) {
-                val x = i.toFloat() / (data.size - 1).toFloat() * w
-                path.lineTo(x, dbToY(data[i], plotH))
+            for (i in i0..max(i1, i0)) {
+                path.lineTo(xOf(i), dbToY(data[i], plotH))
             }
             path.lineTo(w, plotH)
             path.close()
             canvas.drawPath(path, fillPaint)
             // Trace the top edge of the fill.
             val trace = Path()
-            for (i in data.indices) {
-                val x = i.toFloat() / (data.size - 1).toFloat() * w
+            for (i in i0..max(i1, i0)) {
+                val x = xOf(i)
                 val y = dbToY(data[i], plotH)
-                if (i == 0) trace.moveTo(x, y) else trace.lineTo(x, y)
+                if (i == i0) trace.moveTo(x, y) else trace.lineTo(x, y)
             }
             canvas.drawPath(trace, linePaint)
         } else {
@@ -119,21 +329,49 @@ class SpectrumView @JvmOverloads constructor(
             textPaint.textAlign = Paint.Align.LEFT
         }
 
-        // Frequency axis: 5 ticks across the full sample-rate span.
-        if (sampleRateHz > 0 && centerHz > 0) {
-            val low = centerHz - sampleRateHz / 2
+        // Frequency axis: 5 ticks across the CURRENT view span.
+        if (spanReady) {
+            val low = span.viewLowHz()
+            val viewSpan = span.viewSpanHz()
             textPaint.textAlign = Paint.Align.LEFT
             for (i in 0..4) {
-                val f = low + sampleRateHz.toLong() * i / 4
+                val f = low + viewSpan * i / 4
                 val x = w * i / 4f
                 canvas.drawText(fmtMhz(f), x + if (i == 0) 2f else -14f, h - dp(4f), textPaint)
             }
-            // Tuned-frequency marker at the center of the span.
-            val cx = w / 2f
-            canvas.drawLine(cx, 0f, cx, plotH, markerPaint)
-            markerTextPaint.textAlign = Paint.Align.CENTER
-            canvas.drawText(fmtMhz(centerHz), cx, dp(12f), markerTextPaint)
-            markerTextPaint.textAlign = Paint.Align.LEFT
+            // Tuned-frequency marker (follows the tuned frequency).
+            val tx = span.freqToX(tunedFreqHz, width)
+            if (tx in 0f..w) {
+                canvas.drawLine(tx, 0f, tx, plotH, markerPaint)
+                markerTextPaint.textAlign = Paint.Align.CENTER
+                canvas.drawText(
+                    fmtMhz(tunedFreqHz),
+                    tx.coerceIn(30f, maxOf(30f, w - 30f)),
+                    dp(12f), markerTextPaint
+                )
+                markerTextPaint.textAlign = Paint.Align.LEFT
+            }
+            // Off-screen chevron (see WaterfallView): tappable ◀ / ▶ that
+            // hard-centres on the tuned frequency.
+            val chev = chevronRect()
+            if (chev != null) {
+                val dir = span.offScreenDirection(tunedFreqHz)
+                val cy = chev.centerY()
+                val tipX = if (dir < 0) chev.left + dp(6f) else chev.right - dp(6f)
+                val baseX = if (dir < 0) chev.left + dp(22f) else chev.right - dp(22f)
+                val halfH = dp(11f)
+                val tri = Path().apply {
+                    moveTo(tipX, cy)
+                    lineTo(baseX, cy - halfH)
+                    lineTo(baseX, cy + halfH)
+                    close()
+                }
+                canvas.drawPath(tri, chevronPaint)
+                markerTextPaint.textAlign = if (dir < 0) Paint.Align.LEFT else Paint.Align.RIGHT
+                val labelX = if (dir < 0) chev.right + dp(2f) else chev.left - dp(2f)
+                canvas.drawText(fmtMhz(tunedFreqHz), labelX, cy + dp(4f), markerTextPaint)
+                markerTextPaint.textAlign = Paint.Align.LEFT
+            }
         }
     }
 

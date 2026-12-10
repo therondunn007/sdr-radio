@@ -91,6 +91,8 @@ class MainActivity : Activity() {
         private const val KEY_MODE = "mode"
         private const val KEY_AUDIO_ON = "audio_on"
         private const val KEY_SQUELCH = "squelch"
+        /** v1.3: voice sample rate / display span (Narrow 1.024M / Wide 2.4M). */
+        private const val KEY_SPAN_HZ = "span_hz"
         private const val KEY_PPM_ADSB = "ppm_adsb"
         private const val KEY_PPM_VOICE = "ppm_voice"
         private const val FFT_SIZE = 2048
@@ -130,6 +132,21 @@ class MainActivity : Activity() {
 
     // ---- radio state (volatile where read from worker threads) ----
     @Volatile private var tunedFreqHz: Long = 121_500_000L
+    /**
+     * v1.3: current voice sample rate = display span. Narrow 1,024,000 Hz
+     * (default) or Wide 2,400,000 Hz (the RTL-SDR's stable maximum).
+     * Read on the control/DSP threads; written only on the UI thread
+     * (onCreate restore, span button) — the rate change itself is applied
+     * on the control thread via a pump restart.
+     */
+    @Volatile private var radioSpanHz: Int = SdrConfig.RADIO_SAMPLE_RATE
+    /**
+     * v1.3: the shared span state for the spectrum and waterfall views.
+     * Both views hold this same instance; focusing/zooming in either one
+     * shows the same region in the other. [ViewSpan.onChanged] invalidates
+     * both views.
+     */
+    private val viewSpan = ViewSpan()
     @Volatile private var mode: RadioMode = RadioMode.AM
     private var screen: Screen = Screen.RADIO
     private var wantsLive = false
@@ -230,6 +247,8 @@ class MainActivity : Activity() {
     private lateinit var freqEntry: EditText
     private lateinit var spectrumView: SpectrumView
     private lateinit var waterfallView: WaterfallView
+    /** v1.3: span toggle button ("Span: Narrow 1.0 MHz" / "Span: Wide 2.4 MHz"). */
+    private lateinit var spanButton: Button
     private lateinit var meterBar: ProgressBar
     private lateinit var meterLabel: TextView
     private lateinit var squelchBar: SeekBar
@@ -256,7 +275,7 @@ class MainActivity : Activity() {
     private var fineBaseHz = 0L
     // m8: fine-slider changes are debounced; only the latest value applies.
     private val fineApplyRunnable = Runnable {
-        finePendingHz?.let { setTunedFrequency(it) }
+        finePendingHz?.let { setTunedFrequency(it, FollowRule.NUDGE) }
         finePendingHz = null
     }
 
@@ -276,6 +295,13 @@ class MainActivity : Activity() {
 
         tunedFreqHz = prefs.getLong(KEY_LAST_FREQ, 121_500_000L)
             .coerceIn(FREQ_MIN_HZ, FREQ_MAX_HZ)
+        // v1.3: restore the saved display span (Narrow 1.024 MHz default).
+        // Anything else stored is treated as Narrow — only the two offered
+        // rates are ever valid.
+        radioSpanHz = when (prefs.getInt(KEY_SPAN_HZ, SdrConfig.RADIO_SAMPLE_RATE)) {
+            SdrConfig.RADIO_SAMPLE_RATE_WIDE -> SdrConfig.RADIO_SAMPLE_RATE_WIDE
+            else -> SdrConfig.RADIO_SAMPLE_RATE
+        }
         mode = try {
             RadioMode.valueOf(prefs.getString(KEY_MODE, "AM") ?: "AM")
         } catch (_: Exception) {
@@ -292,7 +318,7 @@ class MainActivity : Activity() {
 
         adsbDecoder = AdsbDecoder()
         tracker = AircraftTracker(SdrConfig.HOME_LAT, SdrConfig.HOME_LON)
-        demoVoiceSource = DemoIqSource(SdrConfig.RADIO_SAMPLE_RATE, tunedFreqHz)
+        demoVoiceSource = DemoIqSource(radioSpanHz, tunedFreqHz)
         // v1.2: simulated ATC voice for demo mode. It speaks only when the
         // demo audio path is audible (audio on + above squelch) and uses
         // the tracked aircrafts' callsigns where available. While it is
@@ -310,7 +336,7 @@ class MainActivity : Activity() {
                 try { demoVoiceSource.toneEnabled = !available } catch (_: Exception) { }
             }
         )
-        amDemod = AmDemodulator(SdrConfig.RADIO_SAMPLE_RATE, 12000)
+        amDemod = AmDemodulator(radioSpanHz, 12000)
         rebuildFmDemod()
 
         // v1.1: the Intent MUST be explicit (setPackage) — targetSdk 34
@@ -582,25 +608,53 @@ class MainActivity : Activity() {
         modeRow.addView(modeAdsbButton, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         col.addView(modeRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // Spectrum + waterfall.
-        col.addView(sectionLabel("Spectrum"))
-        spectrumView = SpectrumView(this)
+        // Spectrum + waterfall. Both views share one ViewSpan (same centre,
+        // span and zoom), so a tap/pinch/zoom in either one shows the same
+        // focused region in the other.
+        col.addView(sectionLabel("Spectrum — tap to focus · drag to tune · double-tap for full span"))
+        spectrumView = SpectrumView(this).apply {
+            span = viewSpan
+            onTuneRequested = { hz, jump ->
+                userTune(hz, if (jump) FollowRule.RECENTRE_IF_EDGE else FollowRule.NUDGE)
+            }
+            onFocusRequested = { hz -> viewSpan.focusOn(hz) }
+            onResetZoomRequested = { viewSpan.resetZoom() }
+        }
         col.addView(spectrumView, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(130)))
-        col.addView(sectionLabel("Waterfall — tap/drag to tune, pinch to zoom"))
+        col.addView(sectionLabel("Waterfall — tap to focus · drag to tune · double-tap for full span"))
         waterfallView = WaterfallView(this).apply {
-            onTuneRequested = { hz -> userTune(hz) }
+            span = viewSpan
+            onTuneRequested = { hz, jump ->
+                userTune(hz, if (jump) FollowRule.RECENTRE_IF_EDGE else FollowRule.NUDGE)
+            }
+            onFocusRequested = { hz -> viewSpan.focusOn(hz) }
+            onResetZoomRequested = { viewSpan.resetZoom() }
         }
         col.addView(waterfallView, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(230)))
+        // Any span change redraws both views.
+        viewSpan.onChanged = {
+            waterfallView.invalidate()
+            spectrumView.invalidate()
+        }
 
-        // Zoom buttons.
+        // Zoom buttons. +/− zoom around the tuned frequency; "Full span"
+        // is always visible as the zoom reset (never hidden).
         val zoomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val zoomOutBtn = makeButton("− Zoom").apply { setOnClickListener { waterfallView.zoomOut() } }
-        val zoomInBtn = makeButton("+ Zoom").apply { setOnClickListener { waterfallView.zoomIn() } }
-        val zoomResetBtn = makeButton("Full span").apply { setOnClickListener { waterfallView.resetZoom() } }
+        val zoomOutBtn = makeButton("− Zoom").apply { setOnClickListener { viewSpan.zoomOut() } }
+        val zoomInBtn = makeButton("+ Zoom").apply { setOnClickListener { viewSpan.zoomIn(tunedFreqHz) } }
+        val zoomResetBtn = makeButton("Full span").apply { setOnClickListener { viewSpan.resetZoom() } }
         zoomRow.addView(zoomOutBtn, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         zoomRow.addView(zoomInBtn, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         zoomRow.addView(zoomResetBtn, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         col.addView(zoomRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // Span selector (v1.3): Narrow 1.0 MHz (1.024 MSPS, default) or
+        // Wide 2.4 MHz (2.4 MSPS, the RTL-SDR's stable maximum). Tapping
+        // cycles between the two.
+        spanButton = makeButton(spanButtonText()).apply {
+            setOnClickListener { setRadioSpan(toggleSpanHz()) }
+        }
+        col.addView(spanButton, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // Fine-tune step buttons.
         col.addView(sectionLabel("Fine tune"))
@@ -611,7 +665,7 @@ class MainActivity : Activity() {
         )
         for ((label, delta) in steps) {
             val b = makeButton(label).apply {
-                setOnClickListener { userTune(tunedFreqHz + delta) }
+                setOnClickListener { userTune(tunedFreqHz + delta, FollowRule.NUDGE) }
             }
             stepRow.addView(b, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
@@ -645,7 +699,7 @@ class MainActivity : Activity() {
 
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {
                     mainHandler.removeCallbacks(fineApplyRunnable)
-                    finePendingHz?.let { setTunedFrequency(it) }
+                    finePendingHz?.let { setTunedFrequency(it, FollowRule.NUDGE) }
                     finePendingHz = null
                     seekBar?.progress = 100
                     fineBaseHz = tunedFreqHz
@@ -906,8 +960,11 @@ class MainActivity : Activity() {
     private fun applyInitialUiState() {
         freqDisplay.text = "${fmtMhz(tunedFreqHz)} MHz"
         freqEntry.setText(fmtMhz(tunedFreqHz))
-        waterfallView.setView(tunedFreqHz, SdrConfig.RADIO_SAMPLE_RATE)
+        // v1.3: shared span (restored span rate) for both views, at full
+        // span, centred on the tuned frequency.
+        viewSpan.setView(tunedFreqHz, radioSpanHz)
         waterfallView.tunedFreqHz = tunedFreqHz
+        spectrumView.tunedFreqHz = tunedFreqHz
         rangeLabel.text = "Range ${rangeNm.toInt()} NM"
         refreshBookmarkChips()
         updateModeButtons()
@@ -1062,20 +1119,24 @@ class MainActivity : Activity() {
         updateStatus()
     }
 
-    /** User-initiated retune: stops the scanner, then tunes. */
-    private fun userTune(hz: Long) {
+    /** User-initiated retune: stops the scanner, then tunes with [follow]. */
+    private fun userTune(hz: Long, follow: FollowRule) {
         stopScan()
-        setTunedFrequency(hz)
+        setTunedFrequency(hz, follow)
     }
 
-    private fun setTunedFrequency(hz: Long) {
+    private fun setTunedFrequency(hz: Long, follow: FollowRule) {
         val clamped = hz.coerceIn(FREQ_MIN_HZ, FREQ_MAX_HZ)
         tunedFreqHz = clamped
         prefs.edit().putLong(KEY_LAST_FREQ, clamped).apply()
         freqDisplay.text = "${fmtMhz(clamped)} MHz"
         if (!freqEntry.hasFocus()) freqEntry.setText(fmtMhz(clamped))
-        waterfallView.setView(clamped, SdrConfig.RADIO_SAMPLE_RATE)
+        // Base span follows the tuned frequency; the zoom centre follows
+        // only per the three-tier rule (NUDGE never re-centres).
+        viewSpan.setView(clamped, radioSpanHz)
+        viewSpan.followTuned(clamped, follow)
         waterfallView.tunedFreqHz = clamped
+        spectrumView.tunedFreqHz = clamped
         rebuildFmDemod() // M3: deviation follows the tuned band.
         postControl { retuneVoiceLocked() }
         updateStatus()
@@ -1088,7 +1149,7 @@ class MainActivity : Activity() {
             toast("Enter a frequency in MHz, e.g. 121.500")
             return
         }
-        userTune((mhz * 1_000_000.0).toLong())
+        userTune((mhz * 1_000_000.0).toLong(), FollowRule.HARD_CENTRE)
     }
 
     private fun applyPreset(freqHz: Long, m: RadioMode) {
@@ -1097,7 +1158,7 @@ class MainActivity : Activity() {
             setMode(RadioMode.ADSB)
         } else {
             setMode(m)
-            userTune(freqHz)
+            userTune(freqHz, FollowRule.HARD_CENTRE)
             if (screen != Screen.RADIO) showScreen(Screen.RADIO)
         }
     }
@@ -1373,7 +1434,8 @@ class MainActivity : Activity() {
                 is RtlSdrDriver -> {
                     // M9: check the Boolean returns; on failure surface the
                     // driver's lastError and do not start the pump.
-                    if (!src.setSampleRateHz(SdrConfig.RADIO_SAMPLE_RATE)) {
+                    // v1.3: the voice sample rate is the selected span rate.
+                    if (!src.setSampleRateHz(radioSpanHz)) {
                         postStatusNote("Voice setup failed: ${src.lastError ?: "sample rate rejected"}")
                         return
                     }
@@ -1387,7 +1449,8 @@ class MainActivity : Activity() {
                     src.setAutoGain(true)
                 }
                 is DemoIqSource -> {
-                    src.sampleRateHz = SdrConfig.RADIO_SAMPLE_RATE
+                    // v1.3: the demo source rate follows the selected span.
+                    src.sampleRateHz = radioSpanHz
                     src.setCenterFrequencyHz(tunedFreqHz)
                 }
             }
@@ -1395,6 +1458,7 @@ class MainActivity : Activity() {
             postStatusNote("Voice source setup failed: ${e.message}")
             return
         }
+        rebuildAmDemod()
         rebuildFmDemod()
         voiceRunning = true
         voiceQueue.clear()
@@ -1582,11 +1646,59 @@ class MainActivity : Activity() {
         val wide = tunedFreqHz in 88_000_000L..108_000_000L
         isFmWide = wide
         fmDemod = FmDemodulator(
-            SdrConfig.RADIO_SAMPLE_RATE,
+            radioSpanHz,
             if (wide) 75000f else 5000f,
             24000,
             applyDeemphasis = wide
         )
+    }
+
+    /** v1.3: rebuild the AM demodulator for the current span rate. The AM
+     *  demodulator is built with the IQ rate, so a span change must rebuild
+     *  it too (mirror of [rebuildFmDemod]). */
+    private fun rebuildAmDemod() {
+        amDemod = AmDemodulator(radioSpanHz, 12000)
+    }
+
+    /** v1.3: text for the span toggle button. */
+    private fun spanButtonText(): String =
+        if (radioSpanHz == SdrConfig.RADIO_SAMPLE_RATE_WIDE) "Span: Wide 2.4 MHz"
+        else "Span: Narrow 1.0 MHz"
+
+    /** v1.3: the other span rate (the button cycles Narrow ↔ Wide). */
+    private fun toggleSpanHz(): Int =
+        if (radioSpanHz == SdrConfig.RADIO_SAMPLE_RATE_WIDE) SdrConfig.RADIO_SAMPLE_RATE
+        else SdrConfig.RADIO_SAMPLE_RATE_WIDE
+
+    /**
+     * v1.3: switch the voice sample rate / display span (Narrow 1.024 MHz
+     * or Wide 2.4 MHz). Runs on the UI thread; the live path is reconfigured
+     * on the control thread: the choice is persisted, the demodulators are
+     * rebuilt for the new rate, the shared span is re-based on it (zoom
+     * stays relative to the new full span), and a running voice stream is
+     * restarted at the new rate. The ADS-B pump is untouched — it always
+     * runs at its own 2.4 MSPS.
+     */
+    private fun setRadioSpan(rateHz: Int) {
+        val newRate = when (rateHz) {
+            SdrConfig.RADIO_SAMPLE_RATE_WIDE -> SdrConfig.RADIO_SAMPLE_RATE_WIDE
+            else -> SdrConfig.RADIO_SAMPLE_RATE
+        }
+        if (newRate == radioSpanHz) return
+        radioSpanHz = newRate
+        prefs.edit().putInt(KEY_SPAN_HZ, newRate).apply()
+        spanButton.text = spanButtonText()
+        rebuildAmDemod()
+        rebuildFmDemod()
+        viewSpan.setView(tunedFreqHz, radioSpanHz)
+        postControl {
+            if (voiceRunning) {
+                stopVoicePumpLocked()
+                startVoicePumpLocked()
+            }
+        }
+        statusNote = "Span ${if (newRate == SdrConfig.RADIO_SAMPLE_RATE_WIDE) "2.4 MHz" else "1.0 MHz"}"
+        updateStatus()
     }
 
     // M8: control-thread watchdog, ~1 s. Surfaces a new driver lastError on
@@ -1754,7 +1866,8 @@ class MainActivity : Activity() {
                 for (v in mags) if (v > spanPeak) spanPeak = v
                 peakDb = spanPeak
                 val halfWidthHz = if (mode == RadioMode.FM && isFmWide) 100_000.0 else 12_500.0
-                val binWidthHz = SdrConfig.RADIO_SAMPLE_RATE.toDouble() / (FFT_SIZE / 2)
+                // v1.3: bin width follows the selected span rate.
+                val binWidthHz = radioSpanHz.toDouble() / (FFT_SIZE / 2)
                 val halfBins = (halfWidthHz / binWidthHz).roundToInt().coerceAtLeast(1)
                 val centre = mags.size / 2
                 var centrePeak = -120f
@@ -1762,14 +1875,14 @@ class MainActivity : Activity() {
                     if (mags[i] > centrePeak) centrePeak = mags[i]
                 }
                 centerPeakDb = centrePeak
-                spectrumView.updateSpectrum(mags, tunedFreqHz, SdrConfig.RADIO_SAMPLE_RATE)
+                spectrumView.updateSpectrum(mags, tunedFreqHz, radioSpanHz)
                 waterfallView.pushRow(mags)
                 mainHandler.post { updateMeter() }
                 if (now - lastIdentifyMs >= 500) {
                     lastIdentifyMs = now
                     try {
                         val sigs = SignalIdentifier.identify(
-                            mags, tunedFreqHz, SdrConfig.RADIO_SAMPLE_RATE
+                            mags, tunedFreqHz, radioSpanHz
                         )
                         waterfallView.setSignals(sigs)
                     } catch (_: Exception) {
@@ -2056,7 +2169,7 @@ class MainActivity : Activity() {
         prefs.edit().putString(KEY_MODE, "AM").apply()
         updateModeButtons()
         setAudioOn(true)
-        setTunedFrequency(est.freqHz)
+        setTunedFrequency(est.freqHz, FollowRule.HARD_CENTRE)
         showScreen(Screen.RADIO)
         statusNote = "Tuned to ATC (est.) ${fmtMhz(est.freqHz)} MHz — ${est.facility}"
         updateStatus()
@@ -2082,7 +2195,7 @@ class MainActivity : Activity() {
                 scanFreqHz += SCAN_STEP_HZ
                 if (scanFreqHz > SCAN_HIGH_HZ) scanFreqHz = SCAN_LOW_HZ
                 scanDwellUntilMs = now + SCAN_DWELL_MS
-                setTunedFrequency(scanFreqHz)
+                setTunedFrequency(scanFreqHz, FollowRule.NUDGE)
             }
             mainHandler.postDelayed(this, SCAN_DWELL_MS)
         }
@@ -2096,7 +2209,7 @@ class MainActivity : Activity() {
         scanButton.text = "■ Stop scan"
         // m15: dwell on the starting channel first.
         scanDwellUntilMs = SystemClock.uptimeMillis() + SCAN_DWELL_MS
-        setTunedFrequency(scanFreqHz)
+        setTunedFrequency(scanFreqHz, FollowRule.NUDGE)
         mainHandler.postDelayed(scanTick, SCAN_DWELL_MS)
         updateStatus()
     }
@@ -2149,7 +2262,7 @@ class MainActivity : Activity() {
         }
         for (hz in bookmarks.sorted()) {
             val chip = makeButton(fmtMhz(hz)).apply {
-                setOnClickListener { userTune(hz) }
+                setOnClickListener { userTune(hz, FollowRule.HARD_CENTRE) }
                 setOnLongClickListener {
                     bookmarks.remove(hz)
                     saveBookmarks()

@@ -800,6 +800,9 @@ class RtlSdrDriver(
             if (!tunerWriteRegMask(0x0F, 0x00, 0x80)) return false
             if (!tunerWriteRegMask(0x19, 0x60, 0x60)) return false // polyfil min
             if (!sysfreqSelDvbt()) return false
+            // IF filter at the narrow default here; setSampleRateHzInternal
+            // re-asserts it with the actual stream rate (voice span or
+            // ADS-B 2.4 MSPS) whenever the rate is set.
             tunerSetBw(DEFAULT_SAMPLE_RATE_HZ)
         } finally {
             setI2cRepeater(false)

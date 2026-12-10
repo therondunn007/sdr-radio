@@ -43,6 +43,8 @@ object SdrConfig {
     const val HOME_LAT = 30.2139
     const val HOME_LON = -85.6721
     const val RADIO_SAMPLE_RATE = 1024000
+    /** Wide voice span (v1.3): 2.4 MSPS, the RTL-SDR's stable maximum. */
+    const val RADIO_SAMPLE_RATE_WIDE = 2400000
     const val ADSB_SAMPLE_RATE = 2400000
     const val ADSB_FREQ_HZ = 1090000000L
     const val UAT_FREQ_HZ = 978000000L
