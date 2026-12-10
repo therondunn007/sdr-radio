@@ -594,6 +594,71 @@ fun main() {
     check("LiveATC URL center freq -> feed index", DemoAtcClips.liveAtcUrlForFrequencyHz(125175000L) == "https://www.liveatc.net/feedindex.php", DemoAtcClips.liveAtcUrlForFrequencyHz(125175000L))
     check("LiveATC URL never a stream URL", DemoAtcClips.Category.values().all { true } && !DemoAtcClips.liveAtcUrlForFrequencyHz(118950000L).contains("d.liveatc") && !DemoAtcClips.LIVEATC_INDEX_URL.contains("d.liveatc"))
 
+    // ---------- 13. Demo audio for every band (v1.5) ----------
+    check("Band NOAA 162.55 -> NOAA", DemoAtcClips.categoryForFrequencyHz(162550000L) == DemoAtcClips.Category.NOAA)
+    check("Band NOAA 162.4 -> NOAA", DemoAtcClips.categoryForFrequencyHz(162400000L) == DemoAtcClips.Category.NOAA)
+    check("Band 162.6 (above NOAA) -> GENERAL", DemoAtcClips.categoryForFrequencyHz(162600000L) == DemoAtcClips.Category.GENERAL)
+    check("Band FM 98.1 -> FM", DemoAtcClips.categoryForFrequencyHz(98100000L) == DemoAtcClips.Category.FM)
+    check("Band FM 88.0 -> FM", DemoAtcClips.categoryForFrequencyHz(88000000L) == DemoAtcClips.Category.FM)
+    check("Band FM 108.0 -> FM", DemoAtcClips.categoryForFrequencyHz(108000000L) == DemoAtcClips.Category.FM)
+    check("Band FM 108.1 (above FM) -> GENERAL", DemoAtcClips.categoryForFrequencyHz(108100000L) == DemoAtcClips.Category.GENERAL)
+    check("Band 2m 146.52 -> HAM", DemoAtcClips.categoryForFrequencyHz(146520000L) == DemoAtcClips.Category.HAM)
+    check("Band 70cm 446.0 -> HAM", DemoAtcClips.categoryForFrequencyHz(446000000L) == DemoAtcClips.Category.HAM)
+    check("Band shortwave 10 MHz -> SHORTWAVE", DemoAtcClips.categoryForFrequencyHz(10000000L) == DemoAtcClips.Category.SHORTWAVE)
+    check("Band shortwave 3 MHz -> SHORTWAVE", DemoAtcClips.categoryForFrequencyHz(3000000L) == DemoAtcClips.Category.SHORTWAVE)
+    check("Band shortwave 30 MHz -> SHORTWAVE", DemoAtcClips.categoryForFrequencyHz(30000000L) == DemoAtcClips.Category.SHORTWAVE)
+    check("Band ADS-B 1090 -> NONE (silent)", DemoAtcClips.categoryForFrequencyHz(1090000000L) == DemoAtcClips.Category.NONE)
+    check("Band UAT 978 -> NONE (silent)", DemoAtcClips.categoryForFrequencyHz(978000000L) == DemoAtcClips.Category.NONE)
+    check("Band unknown 50 MHz -> GENERAL (never guesses)", DemoAtcClips.categoryForFrequencyHz(50000000L) == DemoAtcClips.Category.GENERAL)
+    check("Band airband 121.5 still GENERAL", DemoAtcClips.categoryForFrequencyHz(121500000L) == DemoAtcClips.Category.GENERAL)
+    check("Band airband 118.95 still TOWER", DemoAtcClips.categoryForFrequencyHz(118950000L) == DemoAtcClips.Category.TOWER)
+    check("NOAA clips = 2", DemoAtcClips.clipFileNames(DemoAtcClips.Category.NOAA) == listOf("noaa_wx_1", "noaa_wx_2"), DemoAtcClips.clipFileNames(DemoAtcClips.Category.NOAA).toString())
+    check("FM clips = 2", DemoAtcClips.clipFileNames(DemoAtcClips.Category.FM) == listOf("fm_1", "fm_2"), DemoAtcClips.clipFileNames(DemoAtcClips.Category.FM).toString())
+    check("HAM clips = 2", DemoAtcClips.clipFileNames(DemoAtcClips.Category.HAM) == listOf("ham_1", "ham_2"), DemoAtcClips.clipFileNames(DemoAtcClips.Category.HAM).toString())
+    check("SHORTWAVE clips = 1", DemoAtcClips.clipFileNames(DemoAtcClips.Category.SHORTWAVE) == listOf("sw_1"), DemoAtcClips.clipFileNames(DemoAtcClips.Category.SHORTWAVE).toString())
+    check("NONE clips = 0", DemoAtcClips.clipFileNames(DemoAtcClips.Category.NONE).isEmpty())
+    check("isAtcSet TOWER/APPROACH/CENTER/GENERAL", listOf(DemoAtcClips.Category.TOWER, DemoAtcClips.Category.APPROACH, DemoAtcClips.Category.CENTER, DemoAtcClips.Category.GENERAL).all { DemoAtcClips.isAtcSet(it) })
+    check("isAtcSet false for NOAA/FM/HAM/SHORTWAVE/NONE", listOf(DemoAtcClips.Category.NOAA, DemoAtcClips.Category.FM, DemoAtcClips.Category.HAM, DemoAtcClips.Category.SHORTWAVE, DemoAtcClips.Category.NONE).none { DemoAtcClips.isAtcSet(it) })
+    check("Label NONE = ADS-B (data only)", DemoAtcClips.labelForCategory(DemoAtcClips.Category.NONE) == "ADS-B (data only)")
+    check("Label NOAA = NOAA weather", DemoAtcClips.labelForCategory(DemoAtcClips.Category.NOAA) == "NOAA weather")
+    check("FM display name says demo music", DemoAtcClips.displayNameForClip("fm_1").contains("demo music") && DemoAtcClips.displayNameForClip("fm_2").contains("demo music"), DemoAtcClips.displayNameForClip("fm_1"))
+    check("NOAA display name", DemoAtcClips.displayNameForClip("noaa_wx_1") == "NOAA weather report")
+    check("Ham display name", DemoAtcClips.displayNameForClip("ham_1") == "Ham repeater — Egg Harbor")
+
+    // ---------- 14. Tap-to-peak snap (v1.5) ----------
+    val snapSignals = listOf(
+        SignalInfo(121650000L, 25f, "Airband (AM)", Modulation.AM, 8000),
+        SignalInfo(121300000L, 18f, "Airband (AM)", Modulation.AM, 8000)
+    )
+    // Narrow span 1.024 MHz across 344 px: ~2,977 Hz/px, 14 px ~ 41.7 kHz.
+    check("Snap: tap 10 kHz off peak snaps to peak", SignalIdentifier.snapToPeak(121660000L, snapSignals, 121000000L, 1024000, 344) == 121650000L, SignalIdentifier.snapToPeak(121660000L, snapSignals, 121000000L, 1024000, 344).toString())
+    check("Snap: tap on peak stays on peak", SignalIdentifier.snapToPeak(121650000L, snapSignals, 121000000L, 1024000, 344) == 121650000L)
+    check("Snap: tap 150 kHz off peak does NOT snap", SignalIdentifier.snapToPeak(121800000L, snapSignals, 121000000L, 1024000, 344) == 121800000L)
+    check("Snap: tap near second peak snaps to it", SignalIdentifier.snapToPeak(121310000L, snapSignals, 121000000L, 1024000, 344) == 121300000L)
+    check("Snap: empty signals -> tapped freq", SignalIdentifier.snapToPeak(121660000L, emptyList(), 121000000L, 1024000, 344) == 121660000L)
+    check("Snap: zero width -> tapped freq", SignalIdentifier.snapToPeak(121660000L, snapSignals, 121000000L, 1024000, 0) == 121660000L)
+    check("Snap: zero span -> tapped freq", SignalIdentifier.snapToPeak(121660000L, snapSignals, 121000000L, 0, 344) == 121660000L)
+
+    // ---------- 15. Demo scene anchor (v1.5) ----------
+    check("Anchor 121.5 MHz -> 121.5 MHz", DemoIqSource.anchorHzFor(121500000L) == 121500000L, DemoIqSource.anchorHzFor(121500000L).toString())
+    check("Anchor 121.65 MHz -> 121.5 MHz (same block)", DemoIqSource.anchorHzFor(121650000L) == 121500000L, DemoIqSource.anchorHzFor(121650000L).toString())
+    check("Anchor 121.749999 MHz -> 121.5 MHz", DemoIqSource.anchorHzFor(121749999L) == 121500000L)
+    check("Anchor 121.75 MHz -> 121.75 MHz (next block)", DemoIqSource.anchorHzFor(121750000L) == 121750000L)
+    check("AM station does not move within a block", DemoIqSource.stationHzFor(121500000L, 150000.0) == 121650000L && DemoIqSource.stationHzFor(121650000L, 150000.0) == 121650000L)
+    check("FM station does not move within a block", DemoIqSource.stationHzFor(121500000L, -200000.0) == 121300000L && DemoIqSource.stationHzFor(121650000L, -200000.0) == 121300000L)
+
+    // ---------- 16. Fine-tune steps (v1.5) ----------
+    check("FineTune next 1k -> 5k", FineTune.nextStepSize(1000L) == 5000L)
+    check("FineTune next 5k -> 25k", FineTune.nextStepSize(5000L) == 25000L)
+    check("FineTune next 25k -> 1k", FineTune.nextStepSize(25000L) == 1000L)
+    check("FineTune next unknown -> 1k", FineTune.nextStepSize(9999L) == 1000L)
+    check("FineTune label 1k", FineTune.stepLabel(1000L) == "±1 kHz")
+    check("FineTune label 25k", FineTune.stepLabel(25000L) == "±25 kHz")
+    check("FineTune apply +1k", FineTune.applyStep(121500000L, 1000L) == 121501000L)
+    check("FineTune apply -1k", FineTune.applyStep(121500000L, -1000L) == 121499000L)
+    check("FineTune clamps at band bottom", FineTune.applyStep(500000L, -1000L) == 500000L)
+    check("FineTune clamps at band top", FineTune.applyStep(1766000000L, 25000L) == 1766000000L)
+
     println()
     if (failures == 0) {
         println("ALL TESTS PASSED")
