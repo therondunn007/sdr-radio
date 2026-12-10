@@ -216,6 +216,21 @@ class MainActivity : Activity() {
      *  clips when the category actually changes (dragging inside one
      *  band must not restart the audio on every move). */
     private var lastAudioCategory: DemoAtcClips.Category? = null
+    /** v1.6: demo-audio arbitration state for DemoAudioRouter — the
+     *  single source of truth for which demo source is sounding.
+     *  null = not yet determined (clips/TTS still proving themselves);
+     *  false = that source has failed. Set by the availability
+     *  callbacks, read only by applyDemoAudioDecision(). */
+    private var clipsAvailable: Boolean? = null
+    private var ttsAvailable: Boolean? = null
+    private var currentDemoSource: DemoAudioRouter.Source = DemoAudioRouter.Source.SILENT
+    /** v1.6: when true, the demodulated audio is muted in demo mode —
+     *  the demod path (test tone in AM, the FM warble from the demo
+     *  carriers) must never sound while clips or TTS own the audio.
+     *  Written on the main thread (router), read by the voice thread
+     *  in processVoiceBlock; false only in the TONE fallback state. */
+    @Volatile
+    private var demoDemodMuted = true
     /** v1.5: step size for the fine-tune row under the frequency readout. */
     private var fineStepHz = FineTune.DEFAULT_STEP_HZ
     private lateinit var adsbDecoder: AdsbDecoder
@@ -345,8 +360,16 @@ class MainActivity : Activity() {
                 try { tracker.aircraft().mapNotNull { it.callsign } }
                 catch (_: Exception) { emptyList() }
             },
+            // v1.6: the router owns the test tone now — this callback
+            // only reports TTS availability and re-decides. (It used
+            // to toggle toneEnabled directly, and DemoAtcVoice.stop()
+            // used to re-enable the tone as a side effect — either
+            // could switch the tone on underneath the clips.)
             onAvailabilityChanged = { available ->
-                try { demoVoiceSource.toneEnabled = !available } catch (_: Exception) { }
+                try {
+                    ttsAvailable = available
+                    applyDemoAudioDecision()
+                } catch (_: Exception) { }
             }
         )
         // v1.4: real ATC chatter clips for demo mode, matched to the
@@ -378,25 +401,15 @@ class MainActivity : Activity() {
                 "ham_2" to R.raw.ham_2,
                 "sw_1" to R.raw.sw_1
             ),
+            // v1.6: the router owns which source sounds — this
+            // callback only reports clip availability and re-decides.
+            // The old inline fallback (stop voice, tone on/off, start
+            // TTS) lived here and could leave two sources sounding
+            // across a band change.
             onAvailabilityChanged = { clipsOk ->
                 try {
-                    if (clipsOk) {
-                        demoAtcVoice.stop()
-                        demoVoiceSource.toneEnabled = false
-                    } else if (demoModeActive) {
-                        // v1.5: band-aware fallback — the TTS voice
-                        // speaks ATC phraseology, so it only makes sense
-                        // on airband sets; other bands fall back to the
-                        // test tone instead.
-                        val cat = DemoAtcClips.categoryForFrequencyHz(tunedFreqHz)
-                        if (DemoAtcClips.isAtcSet(cat)) {
-                            demoAtcVoice.start()
-                            updateNowPlaying("Now playing: Simulated ATC voice")
-                        } else {
-                            demoVoiceSource.toneEnabled = true
-                            updateNowPlaying("Now playing: Test tone (demo audio unavailable)")
-                        }
-                    }
+                    clipsAvailable = clipsOk
+                    applyDemoAudioDecision()
                 } catch (_: Exception) { }
             },
             onClipStarted = { name, cat ->
@@ -1258,6 +1271,11 @@ class MainActivity : Activity() {
             // mode the screen switch retunes the one dongle.
             showScreen(Screen.RADAR)
             updateStatus()
+            // v1.6: every mode change re-evaluates the demo audio
+            // through the router (a mode change with no frequency
+            // change must still silence the demod path while the
+            // clips own the audio — the AM->FM overlap bug).
+            try { applyDemoAudioDecision() } catch (_: Exception) { }
             return
         }
         val wasAdsb = (mode == RadioMode.ADSB)
@@ -1268,6 +1286,8 @@ class MainActivity : Activity() {
         if (wasAdsb) postControl { applyTopologyLocked() }
         else postControl { ensureAudioPlayerLocked() }
         updateStatus()
+        // v1.6: see above — mode changes re-decide the demo audio.
+        try { applyDemoAudioDecision() } catch (_: Exception) { }
     }
 
     /** User-initiated retune: stops the scanner, then tunes with [follow]. */
@@ -1291,23 +1311,13 @@ class MainActivity : Activity() {
         rebuildFmDemod() // M3: deviation follows the tuned band.
         postControl { retuneVoiceLocked() }
         updateStatus()
-        // v1.5: prompt demo-audio switch — if the tuned frequency moved
-        // to a different audio category, stop the current clip at once
-        // and start one from the new category (short gap). Dragging
-        // inside one band does not restart the audio. Guarded: this
-        // also runs before the clip player exists during startup.
-        try {
-            if (demoModeActive && ::demoAtcClips.isInitialized) {
-                val cat = DemoAtcClips.categoryForFrequencyHz(clamped)
-                if (cat != lastAudioCategory) {
-                    lastAudioCategory = cat
-                    demoAtcClips.retune()
-                    updateNowPlaying(
-                        "Now playing: ${DemoAtcClips.labelForCategory(cat)} — switching…"
-                    )
-                }
-            }
-        } catch (_: Exception) { }
+        // v1.6: every frequency change re-decides the demo audio
+        // through the single router — a category change retunes the
+        // clips, a source change stops everything first and then
+        // starts exactly one source. (v1.5 called retune() inline
+        // here; the mode-change path never reached it at all, which
+        // is how the AM->FM overlap happened.)
+        try { applyDemoAudioDecision() } catch (_: Exception) { }
     }
 
     private fun tuneFromEntry() {
@@ -1336,6 +1346,9 @@ class MainActivity : Activity() {
         prefs.edit().putBoolean(KEY_AUDIO_ON, on).apply()
         audioButton.text = if (on) "Audio: On" else "Audio: Off"
         updateStatus()
+        // v1.6: audio off must stop a playing clip too — the router
+        // decides SILENT and stops all sources.
+        try { applyDemoAudioDecision() } catch (_: Exception) { }
     }
 
     private fun toggleLiveDemo() {
@@ -1574,26 +1587,115 @@ class MainActivity : Activity() {
      * report unavailable (via their onAvailabilityChanged callback),
      * so the two never speak over each other. The tone is silenced
      * up front — if the clips fail, the TTS callback restores the
-     * tone-or-voice fallback chain.
+     * tone-or-voice fallback chain. v1.6: this only (re)seeds the
+     * router's availability state and hands the decision to
+     * [applyDemoAudioDecision] — the old version started the clips
+     * directly and left TTS/tone to side effects in the callbacks.
      */
     private fun syncDemoVoice() {
         try {
             if (!::demoAtcVoice.isInitialized || !::demoAtcClips.isInitialized) return
             if (demoModeActive) {
-                try { demoVoiceSource.toneEnabled = false } catch (_: Exception) { }
-                // v1.5: seed the audio-category tracker so entering demo
-                // does not count as a retune, and show the band while
-                // the first clip is still starting.
+                // Fresh proof round: availability is unknown again
+                // until the first clip/TTS result reports in.
+                clipsAvailable = null
+                ttsAvailable = null
+                currentDemoSource = DemoAudioRouter.Source.SILENT
                 lastAudioCategory = DemoAtcClips.categoryForFrequencyHz(tunedFreqHz)
                 updateNowPlaying(
                     "Now playing: ${DemoAtcClips.labelForCategory(lastAudioCategory!!)} — …"
                 )
-                demoAtcClips.start()
+                applyDemoAudioDecision()
             } else {
                 demoAtcClips.stop()
                 demoAtcVoice.stop()
+                try { demoVoiceSource.toneEnabled = false } catch (_: Exception) { }
+                demoDemodMuted = true
+                clipsAvailable = null
+                ttsAvailable = null
+                currentDemoSource = DemoAudioRouter.Source.SILENT
             }
         } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * v1.6 — THE demo-audio arbitrator. The only place that starts or
+     * stops a demo audio source. Called from [setTunedFrequency],
+     * [setMode], [setAudioOn], [syncDemoVoice] and both availability
+     * callbacks, so every retune and every band change (AM->FM,
+     * FM->AM, airband->NOAA, …) re-decides from scratch.
+     *
+     * Invariant: exactly one demo source sounds at a time. A source
+     * change stops ALL sources first and then starts exactly one
+     * (one stop, then one start — atomic). A category change while
+     * the clips own the audio is a retune, not a source switch.
+     * The demodulated audio (test tone / FM warble) is muted in demo
+     * mode whenever clips or TTS own the audio; it is audible only
+     * in the TONE fallback state. Live mode is never gated here.
+     */
+    private fun applyDemoAudioDecision() {
+        if (!::demoAtcVoice.isInitialized || !::demoAtcClips.isInitialized) return
+        val cat = DemoAtcClips.categoryForFrequencyHz(tunedFreqHz)
+        val catChanged = cat != lastAudioCategory
+        lastAudioCategory = cat
+        val next = DemoAudioRouter.decide(demoModeActive, audioOn, cat, clipsAvailable, ttsAvailable)
+        when (DemoAudioRouter.transition(currentDemoSource, next, catChanged)) {
+            DemoAudioRouter.Transition.NO_CHANGE -> return
+            DemoAudioRouter.Transition.RETUNE_CLIPS -> {
+                // Same source (clips), new category: stop just the
+                // current clip and start one from the new category
+                // after the short gap (retune() releases the player
+                // synchronously, so the gap cannot overlap).
+                try { demoAtcClips.retune() } catch (_: Exception) { }
+                updateNowPlaying(
+                    "Now playing: ${DemoAtcClips.labelForCategory(cat)} — switching…"
+                )
+                return
+            }
+            DemoAudioRouter.Transition.STOP_ALL_THEN_START -> {
+                // Source change: stop EVERYTHING first, then start
+                // exactly one source. No new source starts until
+                // the old ones are stopped.
+                val clipsRunning = try { demoAtcClips.isStarted } catch (_: Exception) { false }
+                try { demoAtcVoice.stop() } catch (_: Exception) { }
+                try { demoVoiceSource.toneEnabled = false } catch (_: Exception) { }
+                demoDemodMuted = true
+                currentDemoSource = next
+                when (next) {
+                    DemoAudioRouter.Source.CLIPS -> {
+                        if (!clipsRunning) {
+                            // Not running yet: make sure the player is
+                            // in a clean state, then start it (it will
+                            // prove availability with its first clip).
+                            try { demoAtcClips.stop() } catch (_: Exception) { }
+                            try { demoAtcClips.start() } catch (_: Exception) { }
+                        }
+                        // Already running: the clips just proved
+                        // themselves for this category — leave them.
+                        updateNowPlaying(
+                            "Now playing: ${DemoAtcClips.labelForCategory(cat)} — …"
+                        )
+                    }
+                    DemoAudioRouter.Source.TTS -> {
+                        try { demoAtcClips.stop() } catch (_: Exception) { }
+                        try { demoAtcVoice.start() } catch (_: Exception) { }
+                        updateNowPlaying("Now playing: Simulated ATC voice")
+                    }
+                    DemoAudioRouter.Source.TONE -> {
+                        try { demoAtcClips.stop() } catch (_: Exception) { }
+                        try { demoVoiceSource.toneEnabled = true } catch (_: Exception) { }
+                        // TONE state: the demodulated audio IS the
+                        // fallback, so unmute it.
+                        demoDemodMuted = false
+                        updateNowPlaying("Now playing: Test tone (demo audio unavailable)")
+                    }
+                    DemoAudioRouter.Source.SILENT -> {
+                        try { demoAtcClips.stop() } catch (_: Exception) { }
+                        updateNowPlaying(if (!audioOn) "Audio off" else "Now playing: —")
+                    }
+                }
+            }
         }
     }
 
@@ -2111,7 +2213,14 @@ class MainActivity : Activity() {
                     fmDemod.demodulate(block, BLOCK_BYTES, pcm)
                 }
                 if (n > 0) {
-                    val muted = !audioOn || centerPeakDb < squelchDb
+                    // v1.6: in demo mode the demodulated audio is
+                    // muted whenever clips or TTS own the audio
+                    // (demoDemodMuted, set by the router) — the AM
+                    // test tone and the FM warble must never sound
+                    // underneath a clip or the TTS voice. Live mode
+                    // is never gated here.
+                    val muted = !audioOn || centerPeakDb < squelchDb ||
+                        (demoModeActive && demoDemodMuted)
                     synchronized(audioLock) {
                         val ap = audioPlayer
                         if (ap != null) {

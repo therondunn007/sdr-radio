@@ -24,6 +24,12 @@ import java.util.Random
  *  - [stop] halts the scheduler, stops the engine and shuts it down,
  *    and is safe to call repeatedly and from pause/destroy. All TTS
  *    calls are guarded so a missing engine can never crash the app.
+ *  - v1.6: [stop] does NOT report availability and does NOT touch the
+ *    test tone. It used to fire onAvailabilityChanged(false), which
+ *    re-enabled the tone as a side effect — any stop of the voice
+ *    could then turn the tone on underneath the clips (the AM->FM
+ *    overlap bug). The activity's [DemoAudioRouter] owns the tone
+ *    now; a genuine TTS failure still reports via [markUnavailable].
  *  - No network is used: on-device TTS only.
  */
 class DemoAtcVoice(
@@ -142,12 +148,16 @@ class DemoAtcVoice(
         }
     }
 
-    /** Stop speaking, stop the scheduler, shut the engine down. Idempotent. */
+    /** Stop speaking, stop the scheduler, shut the engine down. Idempotent.
+     *  v1.6: deliberately does NOT call onAvailabilityChanged — the
+     *  activity's DemoAudioRouter owns the test tone, and the old
+     *  "restore the tone on stop" side effect could switch the tone on
+     *  underneath the clips. A genuine failure still reports through
+     *  [markUnavailable]. */
     @Synchronized
     fun stop() {
         started = false
         handler.removeCallbacks(tick)
-        val wasAvailable = available
         available = false
         try {
             tts?.stop()
@@ -158,12 +168,5 @@ class DemoAtcVoice(
         } catch (_: Exception) {
         }
         tts = null
-        // Restore the test tone if the voice had suppressed it.
-        if (wasAvailable) {
-            try {
-                onAvailabilityChanged(false)
-            } catch (_: Exception) {
-            }
-        }
     }
 }

@@ -32,6 +32,12 @@ import java.util.Random
  *    audio category, the current clip stops at once and a clip from
  *    the new category starts after a short gap — a retune is audible
  *    immediately instead of waiting for a 63–75 s clip to finish.
+ *  - v1.6: at most ONE tick is ever pending ([postTick] removes any
+ *    queued tick before posting), and [playNextClip]/[releasePlayer]
+ *    run under the same lock as the tick/retune/stop — two clips can
+ *    never play at once, and a stale tick can never start a clip
+ *    after a retune/stop. The activity's [DemoAudioRouter] owns which
+ *    source sounds; this player only ever plays its own clips.
  *  - [stop] halts the scheduler and releases the player; safe to call
  *    repeatedly and from pause/destroy. Every MediaPlayer call is
  *    guarded so a bad clip can never crash the app.
@@ -52,6 +58,12 @@ class DemoAtcClipPlayer(
     @Volatile
     private var started = false
 
+    /** True while the player is started (scheduler running). Read by
+     *  the activity's audio router so a source change never stops a
+     *  player that is already running and proving itself. */
+    val isStarted: Boolean
+        get() = started
+
     @Volatile
     private var available = false
 
@@ -71,29 +83,49 @@ class DemoAtcClipPlayer(
     /** Clip file names that failed this session — skipped, not retried. */
     private val failedClips = HashSet<String>()
 
+    /** v1.6: the ONLY way a tick is scheduled. Removes any pending
+     *  tick first, so at most one tick is ever queued — a stale tick
+     *  posted before a retune/stop can never start a clip afterwards.
+     *  Every post site below goes through here. */
+    private fun postTick(delayMs: Long) {
+        handler.removeCallbacks(tick)
+        handler.postDelayed(tick, delayMs)
+    }
+
     /**
      * One scheduling step. If a clip is playing, re-check in 1 s.
      * If squelched/muted, wait 2 s and re-check (not a failure).
      * Otherwise start the next clip for the current category.
+     *
+     * v1.6: runs under the player's lock (same monitor as
+     * [retune]/[stop]/[playNextClip]), so a clip can never start
+     * while a stop is in progress — the single-source property no
+     * longer rests on "everything happens on the main thread".
      */
     private val tick = object : Runnable {
         override fun run() {
+            synchronized(this@DemoAtcClipPlayer) {
+                runTickLocked()
+            }
+        }
+
+        private fun runTickLocked() {
             if (!started) return
             try {
                 if (isPlaying) {
-                    handler.postDelayed(this, 1000)
+                    postTick(1000)
                     return
                 }
                 val audible = try { isAudible() } catch (_: Exception) { false }
                 if (!audible) {
-                    handler.postDelayed(this, 2000)
+                    postTick(2000)
                     return
                 }
                 val cat = try { category() } catch (_: Exception) { DemoAtcClips.Category.GENERAL }
                 if (cat == DemoAtcClips.Category.NONE) {
                     // Data-only band (ADS-B/UAT): silence is correct.
                     // Wait and re-check; never report unavailable.
-                    handler.postDelayed(this, 2000)
+                    postTick(2000)
                     return
                 }
                 if (!playNextClip(cat)) {
@@ -106,7 +138,7 @@ class DemoAtcClipPlayer(
             if (started) {
                 // Next step is driven by the completion listener; this
                 // re-post only guards against a lost callback.
-                handler.postDelayed(this, 15_000)
+                postTick(15_000)
             }
         }
     }
@@ -116,8 +148,7 @@ class DemoAtcClipPlayer(
     fun start() {
         if (started) return
         started = true
-        handler.removeCallbacks(tick)
-        handler.postDelayed(tick, 1000)
+        postTick(1000)
     }
 
     /**
@@ -134,15 +165,20 @@ class DemoAtcClipPlayer(
         if (!started) return
         isPlaying = false
         releasePlayer()
-        handler.removeCallbacks(tick)
-        handler.postDelayed(tick, 400)
+        postTick(400)
     }
 
     /**
      * Try the next clip in [cat] (round-robin, skipping clips that
      * already failed). Returns false only when no playable clip
      * remains in the category.
+     *
+     * v1.6: synchronized (same monitor as the tick/retune/stop), and
+     * any player still held is released BEFORE a new one is created —
+     * the reference can never be overwritten while a player is still
+     * sounding, so two clips can never play at once.
      */
+    @Synchronized
     private fun playNextClip(cat: DemoAtcClips.Category): Boolean {
         val names = DemoAtcClips.clipFileNames(cat)
             .filter { it !in failedClips }
@@ -166,6 +202,9 @@ class DemoAtcClipPlayer(
             failedClips.add(name)
             return playNextClip(cat)
         }
+        // v1.6: never overwrite a live player — release whatever is
+        // held first, so at most one MediaPlayer exists at a time.
+        releasePlayer()
         player = mp
         try {
             mp.setOnCompletionListener {
@@ -176,8 +215,7 @@ class DemoAtcClipPlayer(
                 }
                 if (started) {
                     // Real ATC pauses between transmissions: 2–6 s.
-                    handler.removeCallbacks(tick)
-                    handler.postDelayed(tick, 2000L + rng.nextInt(4000))
+                    postTick(2000L + rng.nextInt(4000))
                 }
             }
             mp.setOnErrorListener { _, _, _ ->
@@ -188,8 +226,7 @@ class DemoAtcClipPlayer(
                 }
                 failedClips.add(name)
                 if (started) {
-                    handler.removeCallbacks(tick)
-                    handler.postDelayed(tick, 500)
+                    postTick(500)
                 }
                 true // error handled; do not also fire completion.
             }
@@ -233,6 +270,9 @@ class DemoAtcClipPlayer(
         handler.removeCallbacks(tick)
     }
 
+    /** v1.6: synchronized (same monitor as the tick/retune/stop) —
+     *  releasing the player can never interleave with starting one. */
+    @Synchronized
     private fun releasePlayer() {
         val mp = player
         player = null
