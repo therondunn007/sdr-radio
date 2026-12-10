@@ -36,6 +36,11 @@ import kotlin.math.roundToInt
  *   (span halves, centred on the tap) and tunes there. The focus is
  *   confirmed after the double-tap timeout, so a double-tap can cancel it
  *   and reset to the full span instead. A drag tunes without changing zoom.
+ * - Tap on a spike (v1.5): a tap within ~14 px of an identified peak
+ *   SNAPS the tune to the peak's exact frequency, so a finger slightly
+ *   off a narrow spike still lands on it. Tapping empty space tunes to
+ *   the exact tapped frequency, as before. A long-press on a spike is
+ *   quick tune & zoom to that spike (same snap applies).
  * - Fine-tune: tap/drag moves the tuned frequency to that x position via
  *   [onTuneRequested]. The tuned marker follows the tuned frequency, and
  *   the view re-centres on it (via [ViewSpan.setView]) so fine-tuning can
@@ -293,8 +298,12 @@ class WaterfallView @JvmOverloads constructor(
                 suppressFocus = isDoubleTap
                 // Capture the tapped frequency BEFORE tuning re-centres the
                 // span: this is the frequency the focus must centre on.
-                tapFreqHz = xToFreq(event.x)
-                tuneAt(event.x, jump = true)
+                // v1.5: snap to a nearby identified peak first, so a tap
+                // on a spike tunes to the spike's exact frequency.
+                tapFreqHz = SignalIdentifier.snapToPeak(
+                    xToFreq(event.x), signals, viewLowHz(), viewSpanHz(), width
+                )
+                tuneAtFreq(tapFreqHz, jump = true)
                 if (isDoubleTap) onResetZoomRequested?.invoke()
                 else postDelayed(longPressRunnable, longPressTimeout.toLong())
                 return true
@@ -357,6 +366,13 @@ class WaterfallView @JvmOverloads constructor(
     private fun tuneAt(x: Float, jump: Boolean) {
         if (span.sampleRateHz > 0 && width > 0) {
             onTuneRequested?.invoke(xToFreq(x), jump)
+        }
+    }
+
+    /** Tune to an exact frequency (used for the snapped tap frequency). */
+    private fun tuneAtFreq(freqHz: Long, jump: Boolean) {
+        if (span.sampleRateHz > 0 && width > 0) {
+            onTuneRequested?.invoke(freqHz, jump)
         }
     }
 

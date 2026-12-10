@@ -34,7 +34,9 @@ import kotlin.math.max
  * double-tap returns to the full span. A tap counts only if the finger
  * moves less than 10 px and lifts within 300 ms. When the tuned frequency
  * leaves the visible span, a tappable ◀ / ▶ chevron at the edge
- * re-centres on it.
+ * re-centres on it. v1.5: a tap within ~14 px of an identified peak
+ * snaps the tune to the peak's exact frequency (same as the waterfall);
+ * the activity feeds this view the identified signals via [setSignals].
  *
  * Threading: [updateSpectrum] may be called from the DSP thread. It copies
  * the magnitudes and uses [postInvalidate], so no caller-side locking is
@@ -79,6 +81,16 @@ class SpectrumView @JvmOverloads constructor(
     var span: ViewSpan = ViewSpan()
 
     @Volatile private var mags: FloatArray? = null
+
+    /** Identified signals, fed by the activity (same list as the
+     *  waterfall). Used only for tap-to-peak snapping (v1.5). */
+    @Volatile private var signals: List<SignalInfo> = emptyList()
+
+    /** Replace the identified-signal list (for tap-to-peak snapping). */
+    fun setSignals(list: List<SignalInfo>) {
+        signals = list.toList()
+        postInvalidate()
+    }
 
     // Tap / drag / long-press tracking — same model as WaterfallView.
     private val doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout()
@@ -200,8 +212,13 @@ class SpectrumView @JvmOverloads constructor(
                 val isDoubleTap = now - lastTapUpTimeMs <= doubleTapTimeout &&
                     kotlin.math.hypot(event.x - lastTapX, event.y - lastTapY) <= doubleTapSlop
                 suppressFocus = isDoubleTap
-                tapFreqHz = span.xToFreq(event.x, width)
-                tuneAt(event.x, jump = true)
+                // v1.5: snap to a nearby identified peak first, so a tap
+                // on a spike tunes to the spike's exact frequency.
+                tapFreqHz = SignalIdentifier.snapToPeak(
+                    span.xToFreq(event.x, width), signals,
+                    span.viewLowHz(), span.viewSpanHz(), width
+                )
+                tuneAtFreq(tapFreqHz, jump = true)
                 if (isDoubleTap) onResetZoomRequested?.invoke()
                 else postDelayed(longPressRunnable, longPressTimeout.toLong())
                 return true
@@ -255,6 +272,13 @@ class SpectrumView @JvmOverloads constructor(
     private fun tuneAt(x: Float, jump: Boolean) {
         if (span.sampleRateHz > 0 && width > 0) {
             onTuneRequested?.invoke(span.xToFreq(x, width), jump)
+        }
+    }
+
+    /** Tune to an exact frequency (used for the snapped tap frequency). */
+    private fun tuneAtFreq(freqHz: Long, jump: Boolean) {
+        if (span.sampleRateHz > 0 && width > 0) {
+            onTuneRequested?.invoke(freqHz, jump)
         }
     }
 

@@ -23,8 +23,15 @@ import java.util.Random
  *  - A clip that fails to load or play is skipped for the rest of
  *    the session; if every clip in the current category fails, the
  *    player reports unavailable via [onAvailabilityChanged] and the
- *    caller falls back to the TTS voice. Availability is reported
- *    once per transition, never spammed.
+ *    caller falls back to the TTS voice (airband) or test tone (other
+ *    bands). Availability is reported once per transition, never spammed.
+ *  - Category NONE (ADS-B/UAT, data only) is deliberately silent: the
+ *    player waits without playing anything and does NOT report
+ *    unavailable — silence is correct there, not a failure.
+ *  - [retune] (v1.5): when the tuned frequency moves to a different
+ *    audio category, the current clip stops at once and a clip from
+ *    the new category starts after a short gap — a retune is audible
+ *    immediately instead of waiting for a 63–75 s clip to finish.
  *  - [stop] halts the scheduler and releases the player; safe to call
  *    repeatedly and from pause/destroy. Every MediaPlayer call is
  *    guarded so a bad clip can never crash the app.
@@ -36,7 +43,8 @@ class DemoAtcClipPlayer(
     private val isAudible: () -> Boolean,
     private val category: () -> DemoAtcClips.Category,
     private val clipResIds: Map<String, Int>,
-    private val onAvailabilityChanged: (Boolean) -> Unit
+    private val onAvailabilityChanged: (Boolean) -> Unit,
+    private val onClipStarted: (String, DemoAtcClips.Category) -> Unit = { _, _ -> }
 ) {
     private val appContext = context.applicationContext
     private val rng = Random()
@@ -82,6 +90,12 @@ class DemoAtcClipPlayer(
                     return
                 }
                 val cat = try { category() } catch (_: Exception) { DemoAtcClips.Category.GENERAL }
+                if (cat == DemoAtcClips.Category.NONE) {
+                    // Data-only band (ADS-B/UAT): silence is correct.
+                    // Wait and re-check; never report unavailable.
+                    handler.postDelayed(this, 2000)
+                    return
+                }
                 if (!playNextClip(cat)) {
                     // Every clip in this category failed: fall back.
                     markUnavailable()
@@ -104,6 +118,24 @@ class DemoAtcClipPlayer(
         started = true
         handler.removeCallbacks(tick)
         handler.postDelayed(tick, 1000)
+    }
+
+    /**
+     * v1.5: retune — stop the current clip at once and start a clip
+     * from the (new) category after a short gap. Called by the activity
+     * when the tuned frequency moves to a different audio category, so
+     * the switch is audible immediately instead of waiting for the
+     * current 63–75 s clip to finish. No-op when not started. The
+     * category is re-read by the next tick, so the caller does not
+     * need to pass it.
+     */
+    @Synchronized
+    fun retune() {
+        if (!started) return
+        isPlaying = false
+        releasePlayer()
+        handler.removeCallbacks(tick)
+        handler.postDelayed(tick, 400)
     }
 
     /**
@@ -167,6 +199,7 @@ class DemoAtcClipPlayer(
                 available = true
                 reportAvailable(true)
             }
+            try { onClipStarted(name, cat) } catch (_: Exception) { }
             return true
         } catch (_: Exception) {
             try {

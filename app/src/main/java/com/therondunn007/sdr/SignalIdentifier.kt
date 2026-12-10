@@ -39,6 +39,48 @@ object SignalIdentifier {
     /** Peak-pick threshold above the noise floor. */
     const val PEAK_THRESHOLD_DB = 10f
 
+    /**
+     * Snap radius for tap-to-tune on a spike (v1.5): a tap within this
+     * many pixels of an identified peak tunes to the peak's exact
+     * frequency instead of the raw tapped frequency, so a fat finger
+     * slightly off a narrow spike still lands on it.
+     */
+    const val SNAP_RADIUS_PX = 14f
+
+    /**
+     * Snap a tapped frequency to the nearest identified peak (v1.5).
+     * Pure — the JVM suite tests it. [signals] is the thresholded list
+     * from [identify] (peaks only, never noise), so a snap only ever
+     * lands on a real signal. The window is [SNAP_RADIUS_PX] converted
+     * to Hz at the current zoom ([viewSpanHz] across [viewWidthPx]).
+     * Returns [tappedHz] unchanged when no peak is within the window,
+     * when there are no signals, or when the view geometry is invalid
+     * — tapping empty space keeps the exact tapped frequency.
+     */
+    fun snapToPeak(
+        tappedHz: Long,
+        signals: List<SignalInfo>,
+        viewLowHz: Long,
+        viewSpanHz: Long,
+        viewWidthPx: Int,
+        snapRadiusPx: Float = SNAP_RADIUS_PX
+    ): Long {
+        if (signals.isEmpty() || viewWidthPx <= 0 || viewSpanHz <= 0) return tappedHz
+        val hzPerPx = viewSpanHz.toDouble() / viewWidthPx.toDouble()
+        val radiusHz = (snapRadiusPx.toDouble() * hzPerPx).toLong()
+        var best: SignalInfo? = null
+        var bestDist = Long.MAX_VALUE
+        for (sig in signals) {
+            val d = kotlin.math.abs(sig.freqHz - tappedHz)
+            if (d < bestDist) {
+                bestDist = d
+                best = sig
+            }
+        }
+        val peak = best ?: return tappedHz
+        return if (bestDist <= radiusHz) peak.freqHz else tappedHz
+    }
+
     /** Bandwidth is measured at this many dB below the peak. */
     const val BANDWIDTH_DROP_DB = 6f
 

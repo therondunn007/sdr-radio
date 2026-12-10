@@ -208,6 +208,16 @@ class MainActivity : Activity() {
     private lateinit var demoAtcVoice: DemoAtcVoice
     /** v1.4: real ATC chatter clips (Freesound) for demo mode only. */
     private lateinit var demoAtcClips: DemoAtcClipPlayer
+    /** v1.5: "Now playing" line for demo audio (clip/category). */
+    private lateinit var nowPlayingView: TextView
+    /** v1.5: step-size button in the fine-tune row (text shows ±1/5/25 kHz). */
+    private lateinit var fineStepButton: Button
+    /** v1.5: last demo-audio category, so a retune only restarts the
+     *  clips when the category actually changes (dragging inside one
+     *  band must not restart the audio on every move). */
+    private var lastAudioCategory: DemoAtcClips.Category? = null
+    /** v1.5: step size for the fine-tune row under the frequency readout. */
+    private var fineStepHz = FineTune.DEFAULT_STEP_HZ
     private lateinit var adsbDecoder: AdsbDecoder
     private lateinit var tracker: AircraftTracker
     private lateinit var amDemod: AmDemodulator
@@ -341,9 +351,11 @@ class MainActivity : Activity() {
         )
         // v1.4: real ATC chatter clips for demo mode, matched to the
         // tuned frequency's label (Tower/Approach/Center/General).
-        // Clips play first; the TTS voice is the fallback and starts
-        // only if the clips report unavailable. While clips are
-        // playing the TTS voice and the test tone are both suppressed.
+        // v1.5: same player now covers every band (NOAA / FM / ham /
+        // shortwave clips, ADS-B silent). Clips play first; the TTS
+        // voice is the fallback for airband sets only, and the test
+        // tone for other bands. While clips are playing the TTS voice
+        // and the test tone are both suppressed.
         demoAtcClips = DemoAtcClipPlayer(
             context = this,
             handler = mainHandler,
@@ -357,7 +369,14 @@ class MainActivity : Activity() {
                 "atc_airband" to R.raw.atc_airband,
                 "atc_approach_1" to R.raw.atc_approach_1,
                 "atc_approach_2" to R.raw.atc_approach_2,
-                "atc_general_1" to R.raw.atc_general_1
+                "atc_general_1" to R.raw.atc_general_1,
+                "noaa_wx_1" to R.raw.noaa_wx_1,
+                "noaa_wx_2" to R.raw.noaa_wx_2,
+                "fm_1" to R.raw.fm_1,
+                "fm_2" to R.raw.fm_2,
+                "ham_1" to R.raw.ham_1,
+                "ham_2" to R.raw.ham_2,
+                "sw_1" to R.raw.sw_1
             ),
             onAvailabilityChanged = { clipsOk ->
                 try {
@@ -365,8 +384,27 @@ class MainActivity : Activity() {
                         demoAtcVoice.stop()
                         demoVoiceSource.toneEnabled = false
                     } else if (demoModeActive) {
-                        demoAtcVoice.start()
+                        // v1.5: band-aware fallback — the TTS voice
+                        // speaks ATC phraseology, so it only makes sense
+                        // on airband sets; other bands fall back to the
+                        // test tone instead.
+                        val cat = DemoAtcClips.categoryForFrequencyHz(tunedFreqHz)
+                        if (DemoAtcClips.isAtcSet(cat)) {
+                            demoAtcVoice.start()
+                            updateNowPlaying("Now playing: Simulated ATC voice")
+                        } else {
+                            demoVoiceSource.toneEnabled = true
+                            updateNowPlaying("Now playing: Test tone (demo audio unavailable)")
+                        }
                     }
+                } catch (_: Exception) { }
+            },
+            onClipStarted = { name, cat ->
+                try {
+                    updateNowPlaying(
+                        "Now playing: ${DemoAtcClips.labelForCategory(cat)} — " +
+                            DemoAtcClips.displayNameForClip(name)
+                    )
                 } catch (_: Exception) { }
             }
         )
@@ -589,6 +627,53 @@ class MainActivity : Activity() {
         }
         col.addView(freqDisplay, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        // v1.5: fine-tune row, right under the frequency readout so it
+        // is always visible without scrolling (the old "Fine tune"
+        // step row sat below the waterfall + zoom + span rows, i.e.
+        // below the fold on the Fold 5 cover screen, and Theron never
+        // found it). − / + step by the selected size; the middle button
+        // cycles the step 1 kHz -> 5 kHz -> 25 kHz. Drag-to-tune on the
+        // graphs is unchanged.
+        val fineTuneRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val fineMinus = makeButton("−").apply {
+            textSize = 22f
+            minHeight = dp(56)
+            setOnClickListener {
+                userTune(FineTune.applyStep(tunedFreqHz, -fineStepHz), FollowRule.NUDGE)
+            }
+        }
+        fineStepButton = makeButton(FineTune.stepLabel(fineStepHz)).apply {
+            minHeight = dp(56)
+            setOnClickListener {
+                fineStepHz = FineTune.nextStepSize(fineStepHz)
+                fineStepButton.text = FineTune.stepLabel(fineStepHz)
+            }
+        }
+        val finePlus = makeButton("+").apply {
+            textSize = 22f
+            minHeight = dp(56)
+            setOnClickListener {
+                userTune(FineTune.applyStep(tunedFreqHz, fineStepHz), FollowRule.NUDGE)
+            }
+        }
+        fineTuneRow.addView(fineMinus, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        fineTuneRow.addView(fineStepButton, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        fineTuneRow.addView(finePlus, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        col.addView(fineTuneRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // v1.5: "Now playing" line — shows which demo audio is playing
+        // (band + clip name), so a retune's audio switch is visible as
+        // well as audible. Updated by the clip player, the TTS/tone
+        // fallback, and the retune path.
+        nowPlayingView = TextView(this).apply {
+            text = "Now playing: —"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#FFD166"))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        col.addView(nowPlayingView, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         // Frequency entry (MHz, kHz precision) + Tune button.
         val entryRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         freqEntry = EditText(this).apply {
@@ -694,7 +779,9 @@ class MainActivity : Activity() {
         }
         col.addView(spanButton, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        // Fine-tune step buttons.
+        // Fine-tune step buttons (kept; the primary fine-tune row now
+        // lives right under the frequency readout, v1.5, so this one is
+        // a second way to do the same thing, not the only one).
         col.addView(sectionLabel("Fine tune"))
         val stepRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val steps = listOf(
@@ -871,8 +958,10 @@ class MainActivity : Activity() {
             setPadding(dp(4), dp(2), dp(4), dp(2))
         }, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         // v1.4: demo-chatter credits (CC-BY authors must be credited).
+        // v1.5: extended with the NOAA / ham / shortwave / FM authors.
+        // The FM clips are CC0 demo music, not a real station's broadcast.
         col.addView(TextView(this).apply {
-            text = "Demo chatter: real ATC recordings from Freesound — tower clips: James UK (CC0); airband: deleted_user_2906614 (CC0); Boston Approach: digifishmusic (CC-BY); Brisbane Approach: -CASK- (CC-BY); Vancouver: 833-45 (CC-BY). freesound.org"
+            text = "Demo audio: real recordings from Freesound — ATC tower clips: James UK (CC0); airband: deleted_user_2906614 (CC0); Boston Approach: digifishmusic (CC-BY); Brisbane Approach: -CASK- (CC-BY); Vancouver: 833-45 (CC-BY). NOAA weather: relwin, MasterJake2000 (CC0). Ham repeaters: KB3JUV (CC-BY). Shortwave: ok1has (CC0). FM: code_box, carloseton (CC0) — demo music, not a real station's broadcast. freesound.org"
             textSize = 12f
             setTextColor(Color.parseColor("#9FB4D8"))
             setPadding(dp(4), dp(2), dp(4), dp(2))
@@ -1202,6 +1291,23 @@ class MainActivity : Activity() {
         rebuildFmDemod() // M3: deviation follows the tuned band.
         postControl { retuneVoiceLocked() }
         updateStatus()
+        // v1.5: prompt demo-audio switch — if the tuned frequency moved
+        // to a different audio category, stop the current clip at once
+        // and start one from the new category (short gap). Dragging
+        // inside one band does not restart the audio. Guarded: this
+        // also runs before the clip player exists during startup.
+        try {
+            if (demoModeActive && ::demoAtcClips.isInitialized) {
+                val cat = DemoAtcClips.categoryForFrequencyHz(clamped)
+                if (cat != lastAudioCategory) {
+                    lastAudioCategory = cat
+                    demoAtcClips.retune()
+                    updateNowPlaying(
+                        "Now playing: ${DemoAtcClips.labelForCategory(cat)} — switching…"
+                    )
+                }
+            }
+        } catch (_: Exception) { }
     }
 
     private fun tuneFromEntry() {
@@ -1475,6 +1581,13 @@ class MainActivity : Activity() {
             if (!::demoAtcVoice.isInitialized || !::demoAtcClips.isInitialized) return
             if (demoModeActive) {
                 try { demoVoiceSource.toneEnabled = false } catch (_: Exception) { }
+                // v1.5: seed the audio-category tracker so entering demo
+                // does not count as a retune, and show the band while
+                // the first clip is still starting.
+                lastAudioCategory = DemoAtcClips.categoryForFrequencyHz(tunedFreqHz)
+                updateNowPlaying(
+                    "Now playing: ${DemoAtcClips.labelForCategory(lastAudioCategory!!)} — …"
+                )
                 demoAtcClips.start()
             } else {
                 demoAtcClips.stop()
@@ -1482,6 +1595,14 @@ class MainActivity : Activity() {
             }
         } catch (_: Exception) {
         }
+    }
+
+    /** v1.5: set the "Now playing" line, if it exists yet (startup
+     *  tunes before buildUi runs). Safe to call from any callback. */
+    private fun updateNowPlaying(text: String) {
+        try {
+            if (::nowPlayingView.isInitialized) nowPlayingView.text = text
+        } catch (_: Exception) { }
     }
 
     /**
@@ -1976,6 +2097,7 @@ class MainActivity : Activity() {
                             mags, tunedFreqHz, radioSpanHz
                         )
                         waterfallView.setSignals(sigs)
+                        spectrumView.setSignals(sigs)
                     } catch (_: Exception) {
                     }
                 }
