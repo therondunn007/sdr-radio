@@ -1,0 +1,444 @@
+package com.therondunn007.sdr
+
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * JVM self-test for the ADS-B module (NOT part of the app — lives in /tmp).
+ * Run: kotlinc -include-runtime -d test.jar <app sources> TestMain.kt
+ *      java -jar test.jar
+ * Exits non-zero on any failure. Prints PASS/FAIL per check.
+ *
+ * NOTE: /tmp is wiped occasionally in this environment; a durable copy
+ * of this file is kept at ~/workspace/sdr-radio/jvm-test/TestMain.kt.
+ */
+private var failures = 0
+
+private fun check(name: String, cond: Boolean, detail: String = "") {
+    if (cond) {
+        println("PASS: $name${if (detail.isNotEmpty()) " — $detail" else ""}")
+    } else {
+        failures++
+        println("FAIL: $name${if (detail.isNotEmpty()) " — $detail" else ""}")
+    }
+}
+
+private fun checkNear(name: String, actual: Double, expected: Double, tol: Double) {
+    check(name, abs(actual - expected) <= tol, "actual=$actual expected=$expected tol=$tol")
+}
+
+private fun hexBytes(hex: String): ByteArray {
+    val clean = hex.replace(" ", "")
+    val out = ByteArray(clean.length / 2)
+    for (i in out.indices) {
+        out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+    }
+    return out
+}
+
+// ---- Gillham encoder (inverse of AdsbDecoder.modeAToModeC + Gray encode) ----
+// Used ONLY by this test to build known-good Gillham fields.
+private fun grayEncode(v: Int): Int = v xor (v ushr 1)
+
+private fun gillhamAc12(altFt: Int): Int {
+    require(altFt % 100 == 0 && altFt >= -1000)
+    val n = altFt / 100 // ModeAToModeC returns n; alt = 100 * n
+    val total = n + 13
+    var five = total / 5
+    var rem = total % 5
+    if (rem == 0) {
+        five -= 1
+        rem = 5
+    }
+    val oneRaw = if (five % 2 == 1) 6 - rem else rem
+    // dump1090's ModeAToModeC swaps raw 5 <-> 7 and then rejects 7, so
+    // the only raw 100-ft counts that decode are 1,2,3,4,7 (raw 5 is
+    // invalid). A wanted count of 5 must therefore be encoded as 7.
+    // (Cross-check: patent Gillham table, -800 ft is C1=1,C2=0,C4=0,
+    // i.e. raw count 7 remapped to 5.)
+    val oneToEncode = if (oneRaw == 5) 7 else oneRaw
+    val g8 = grayEncode(five) // bits MSB->LSB: D2 D4 A1 A2 A4 B1 B2 B4
+    val g3 = grayEncode(oneToEncode) // bits MSB->LSB: C1 C2 C4
+    // 13-bit field, MSB->LSB: C1 A1 C2 A2 C4 A4 M(0) B1 Q(0) B2 D2 B4 D4
+    var n13 = 0
+    n13 = n13 or (((g3 ushr 2) and 1) shl 12) // C1
+    n13 = n13 or (((g8 ushr 5) and 1) shl 11) // A1
+    n13 = n13 or (((g3 ushr 1) and 1) shl 10) // C2
+    n13 = n13 or (((g8 ushr 4) and 1) shl 9) // A2
+    n13 = n13 or ((g3 and 1) shl 8) // C4
+    n13 = n13 or (((g8 ushr 3) and 1) shl 7) // A4
+    n13 = n13 or (((g8 ushr 2) and 1) shl 5) // B1
+    n13 = n13 or (((g8 ushr 1) and 1) shl 3) // B2
+    n13 = n13 or (((g8 ushr 7) and 1) shl 2) // D2
+    n13 = n13 or ((g8 and 1) shl 1) // B4
+    n13 = n13 or (((g8 ushr 6) and 1) shl 0) // D4
+    // Remove the M bit (bit 6) to get the 12-bit AC12 field.
+    return ((n13 ushr 1) and 0xFC0) or (n13 and 0x3F)
+}
+
+// ---- ID13 encoder (inverse of decodeId13Field) for DF5/DF21 test frames ----
+private fun encodeId13(squawk: String): Int {
+    require(squawk.length == 4)
+    val a = squawk[0] - '0'
+    val b = squawk[1] - '0'
+    val c = squawk[2] - '0'
+    val d = squawk[3] - '0'
+    var id13 = 0
+    id13 = id13 or ((c and 1) shl 12) // C1
+    id13 = id13 or ((a and 1) shl 11) // A1
+    id13 = id13 or (((c ushr 1) and 1) shl 10) // C2
+    id13 = id13 or (((a ushr 1) and 1) shl 9) // A2
+    id13 = id13 or (((c ushr 2) and 1) shl 8) // C4
+    id13 = id13 or (((a ushr 2) and 1) shl 7) // A4
+    id13 = id13 or ((b and 1) shl 5) // B1
+    id13 = id13 or ((d and 1) shl 4) // D1
+    id13 = id13 or (((b ushr 1) and 1) shl 3) // B2
+    id13 = id13 or (((d ushr 1) and 1) shl 2) // D2
+    id13 = id13 or (((b ushr 2) and 1) shl 1) // B4
+    id13 = id13 or (((d ushr 2) and 1) shl 0) // D4
+    return id13
+}
+
+private fun buildDf21(icao: Int, squawk: String): ByteArray {
+    val id13 = encodeId13(squawk)
+    val out = ByteArray(7)
+    out[0] = ((21 shl 3) or 0).toByte() // DF21, FS 0
+    out[1] = 0 // DR 0, UM 0
+    out[2] = ((id13 ushr 8) and 0x1F).toByte()
+    out[3] = (id13 and 0xFF).toByte()
+    val ap = AdsbDecoder.crc24(out, 4) xor icao
+    out[4] = (ap ushr 16).toByte()
+    out[5] = (ap ushr 8).toByte()
+    out[6] = ap.toByte()
+    return out
+}
+
+// ---- 112-bit DF20/DF21 builders (real 14-byte Comm-B replies) ----
+private fun buildDf21Long(icao: Int, squawk: String): ByteArray {
+    val id13 = encodeId13(squawk)
+    val out = ByteArray(14)
+    out[0] = ((21 shl 3) or 0).toByte() // DF21, FS 0
+    out[1] = 0 // DR 0, UM 0
+    out[2] = ((id13 ushr 8) and 0x1F).toByte()
+    out[3] = (id13 and 0xFF).toByte()
+    // MB (bytes 4-10) all zero.
+    val ap = AdsbDecoder.crc24(out, 11) xor icao
+    out[11] = (ap ushr 16).toByte()
+    out[12] = (ap ushr 8).toByte()
+    out[13] = ap.toByte()
+    return out
+}
+
+private fun buildDf20Long(icao: Int, ac13: Int): ByteArray {
+    val out = ByteArray(14)
+    out[0] = ((20 shl 3) or 0).toByte() // DF20, FS 0
+    out[1] = 0 // DR 0, UM 0
+    out[2] = ((ac13 ushr 8) and 0x1F).toByte()
+    out[3] = (ac13 and 0xFF).toByte()
+    // MB (bytes 4-10) all zero.
+    val ap = AdsbDecoder.crc24(out, 11) xor icao
+    out[11] = (ap ushr 16).toByte()
+    out[12] = (ap ushr 8).toByte()
+    out[13] = ap.toByte()
+    return out
+}
+
+private fun buildDf4(icao: Int, ac13: Int): ByteArray {
+    val out = ByteArray(7)
+    out[0] = ((4 shl 3) or 0).toByte() // DF4, FS 0
+    out[1] = 0 // DR 0, UM 0
+    out[2] = ((ac13 ushr 8) and 0x1F).toByte()
+    out[3] = (ac13 and 0xFF).toByte()
+    val ap = AdsbDecoder.crc24(out, 4) xor icao
+    out[4] = (ap ushr 16).toByte()
+    out[5] = (ap ushr 8).toByte()
+    out[6] = ap.toByte()
+    return out
+}
+
+// 12-bit Q-bit altitude field for a 25-ft-step altitude.
+private fun qbitAc12(altFt: Int): Int {
+    val n = (altFt + 1000) / 25
+    return ((n ushr 4) shl 5) or 0x10 or (n and 0x0F)
+}
+
+// Insert the M bit (0) at bit 6 of a 12-bit altitude code -> 13-bit AC field.
+private fun ac13FromAc12(ac12: Int): Int = ((ac12 and 0xFC0) shl 1) or (ac12 and 0x3F)
+
+// ---- IQ synthesiser: turn a 112-bit frame into 2.4 Msps unsigned I/Q ----
+private fun synthIq(frame: ByteArray): ByteArray {
+    val nSamples = 288
+    val iq = ByteArray(nSamples * 2)
+    fun bitAt(j: Int): Int {
+        val byte = frame[j / 8].toInt() and 0xFF
+        return (byte ushr (7 - (j % 8))) and 1
+    }
+    fun inPulse(tUs: Double): Boolean {
+        // Preamble pulses.
+        if (tUs < 0.5 || (tUs >= 1.0 && tUs < 1.5) ||
+            (tUs >= 3.5 && tUs < 4.0) || (tUs >= 4.5 && tUs < 5.0)
+        ) return true
+        // Data bits: bit j spans [8+j, 9+j); pulse in first half if 1.
+        if (tUs >= 8.0) {
+            val j = tUs.toInt() - 8
+            if (j in 0 until 112) {
+                val frac = tUs - (8.0 + j)
+                return if (bitAt(j) == 1) frac < 0.5 else frac >= 0.5
+            }
+        }
+        return false
+    }
+    for (k in 0 until nSamples) {
+        val tUs = (k + 0.5) / 2.4
+        val mag = if (inPulse(tUs)) 120 else 5
+        iq[k * 2] = (127 + mag).toByte()
+        iq[k * 2 + 1] = 127.toByte()
+    }
+    return iq
+}
+
+fun main() {
+    // ---------- 1. CRC-24 + callsign ----------
+    val klmHex = "8D4840D6202CC371C32CE0576098"
+    val klm = hexBytes(klmHex)
+    val crc = AdsbDecoder.crc24(klm, 11)
+    check("CRC-24 of KLM frame == parity 0x576098", crc == 0x576098, "crc=0x${crc.toString(16)}")
+    val decoder = AdsbDecoder()
+    val klmFrame = decoder.parseFrame(klm)
+    check("KLM frame parses", klmFrame != null)
+    check("KLM ICAO 4840D6", klmFrame?.icao == "4840D6", "icao=${klmFrame?.icao}")
+    check("KLM callsign KLM1023", klmFrame?.callsign == "KLM1023", "callsign=${klmFrame?.callsign}")
+    val corrupt = klm.copyOf()
+    corrupt[5] = (corrupt[5].toInt() xor 0x01).toByte() // flip one ME bit
+    check("Corrupted frame rejected (CRC)", decoder.parseFrame(corrupt) == null)
+    // Callsign with an invalid charset index (27) in the middle: must
+    // become a space, never '#'. KLM frame ME[3] 0x71 -> 0x5B swaps
+    // char 3 ('1', idx 49) for idx 27; CRC recomputed.
+    val badCall = klm.copyOf()
+    badCall[7] = 0x5B.toByte()
+    val badCallCrc = AdsbDecoder.crc24(badCall, 11)
+    badCall[11] = (badCallCrc ushr 16).toByte()
+    badCall[12] = (badCallCrc ushr 8).toByte()
+    badCall[13] = badCallCrc.toByte()
+    val badCallFrame = decoder.parseFrame(badCall)
+    check("Callsign invalid index -> space, no '#'", badCallFrame?.callsign == "KLM 023", "callsign=${badCallFrame?.callsign}")
+
+    // ---------- 2. CPR global decode (published pair) ----------
+    val evenHex = "8D40621D58C382D690C8AC2863A7"
+    val oddHex = "8D40621D58C386435CC412692AD6"
+    val even = hexBytes(evenHex)
+    val odd = hexBytes(oddHex)
+    val crcEven = AdsbDecoder.crc24(even, 11)
+    val crcOdd = AdsbDecoder.crc24(odd, 11)
+    val parEven = ((even[11].toInt() and 0xFF) shl 16) or ((even[12].toInt() and 0xFF) shl 8) or (even[13].toInt() and 0xFF)
+    val parOdd = ((odd[11].toInt() and 0xFF) shl 16) or ((odd[12].toInt() and 0xFF) shl 8) or (odd[13].toInt() and 0xFF)
+    check("CPR even frame CRC valid", crcEven == parEven, "crc=0x${crcEven.toString(16)} parity=0x${parEven.toString(16)}")
+    check("CPR odd frame CRC valid", crcOdd == parOdd, "crc=0x${crcOdd.toString(16)} parity=0x${parOdd.toString(16)}")
+    // Feed odd first, then even, so the even frame is newer (the published
+    // position 52.2572/3.91937 is the even-newer result).
+    val d2 = AdsbDecoder()
+    val fOddFirst = d2.parseFrame(odd)
+    check("Odd frame alone: no position yet", fOddFirst?.lat == null && fOddFirst?.altitudeFt == 38000, "alt=${fOddFirst?.altitudeFt}")
+    Thread.sleep(5) // make the even frame unambiguously newer
+    val fEvenSecond = d2.parseFrame(even)
+    println("INFO: CPR decoded position = ${fEvenSecond?.lat}, ${fEvenSecond?.lon} (published: 52.2572, 3.91937)")
+    checkNear("CPR latitude 52.2572", fEvenSecond?.lat ?: 0.0, 52.2572, 0.001)
+    checkNear("CPR longitude 3.91937", fEvenSecond?.lon ?: 0.0, 3.91937, 0.0005)
+    check("CPR altitude 38000 ft", fEvenSecond?.altitudeFt == 38000, "alt=${fEvenSecond?.altitudeFt}")
+    // Reverse order: odd newer gives the odd latitude (different, by design).
+    val d3 = AdsbDecoder()
+    d3.parseFrame(even)
+    Thread.sleep(5) // make the odd frame unambiguously newer
+    val fOddSecond = d3.parseFrame(odd)
+    println("INFO: CPR odd-newer position = ${fOddSecond?.lat}, ${fOddSecond?.lon} (expected ~52.2661, ~3.9386)")
+    checkNear("CPR odd-newer latitude", fOddSecond?.lat ?: 0.0, 52.2661, 0.002)
+    checkNear("CPR odd-newer longitude", fOddSecond?.lon ?: 0.0, 3.9386, 0.002)
+    // CPR pair that decodes to latitude ~123 deg (even) / ~123 deg (odd)
+    // — passes the NL check (both NL 1) but is geographically
+    // impossible, so it must be rejected. evenLat=65536 (latE 0.5),
+    // oddLat=20316 (latO ~0.155): j=20, latEven = 6*(20+0.5) = 123.0.
+    check(
+        "CPR rejects impossible latitude pair (~123 deg)",
+        AdsbDecoder.cprGlobalDecode(65536, 0, 20316, 0, true) == null
+    )
+
+    // ---------- 3. Velocity (published frame) ----------
+    val vel = hexBytes("8D485020994409940838175B284F")
+    val d4 = AdsbDecoder()
+    val velFrame = d4.parseFrame(vel)
+    check("Velocity frame parses", velFrame != null)
+    checkNear("Velocity ground speed ~159 kt", velFrame?.speedKts ?: 0.0, 159.2, 1.0)
+    checkNear("Velocity track ~183 deg", velFrame?.headingDeg ?: 0.0, 182.9, 1.0)
+    check("Velocity vertical rate -832 fpm", velFrame?.verticalRateFpm == -832, "vr=${velFrame?.verticalRateFpm}")
+
+    // ---------- 4. Altitude: Q-bit + Gillham ----------
+    check("Q-bit altitude 0xC38 = 38000 ft", AdsbDecoder.decodeAc12Field(0xC38) == 38000)
+    check("Gillham altitude 0x20A = 0 ft", AdsbDecoder.decodeAc12Field(0x20A) == 0, "got=${AdsbDecoder.decodeAc12Field(0x20A)}")
+    check("Gillham altitude 0x08A = -200 ft", AdsbDecoder.decodeAc12Field(0x08A) == -200, "got=${AdsbDecoder.decodeAc12Field(0x08A)}")
+    var gillhamBad = 0
+    for (alt in -1000..40000 step 100) {
+        val field = gillhamAc12(alt)
+        val decoded = AdsbDecoder.decodeAc12Field(field)
+        if (decoded != alt) {
+            gillhamBad++
+            if (gillhamBad <= 3) println("  Gillham mismatch: alt=$alt field=0x${field.toString(16)} decoded=$decoded")
+        }
+    }
+    check("Gillham round-trip -1000..40000 ft step 100", gillhamBad == 0, "mismatches=$gillhamBad")
+    check("Gillham max 126700 ft", AdsbDecoder.decodeAc12Field(gillhamAc12(126700)) == 126700)
+    check("Gillham invalid code rejected", AdsbDecoder.decodeAc12Field(0x000) == null)
+
+    // ---------- 5. Squawk via DF5/DF21 (Gillham ID field) ----------
+    val d5 = AdsbDecoder()
+    d5.parseFrame(klm) // registers ICAO 4840D6
+    for (sq in listOf("1200", "7500", "7777", "0001", "4567")) {
+        val f21 = d5.parseFrame(buildDf21(0x4840D6, sq))
+        check("DF21 squawk $sq", f21?.squawk == sq && f21?.icao == "4840D6", "got=${f21?.squawk}/${f21?.icao}")
+    }
+    val d6 = AdsbDecoder() // fresh decoder: ICAO never seen in DF17
+    check(
+        "DF21 from unknown ICAO unattributed (null)",
+        d6.parseFrame(buildDf21(0xABCDEF, "1200")) == null
+    )
+    // DF5 (short surveillance identity reply) uses the same ID/AP layout.
+    val df5 = buildDf21(0x4840D6, "1200").copyOf()
+    df5[0] = ((5 shl 3) or 0).toByte()
+    val ap5 = AdsbDecoder.crc24(df5, 4) xor 0x4840D6
+    df5[4] = (ap5 ushr 16).toByte()
+    df5[5] = (ap5 ushr 8).toByte()
+    df5[6] = ap5.toByte()
+    val f5 = d5.parseFrame(df5)
+    check("DF5 squawk 1200", f5?.squawk == "1200" && f5?.df == 5, "got=${f5?.squawk}/${f5?.df}")
+
+    // ---------- 5b. DF21 (112-bit) / DF20 / DF4 — B7 fix ----------
+    val d5b = AdsbDecoder()
+    d5b.parseFrame(klm) // registers ICAO 4840D6
+    for (sq in listOf("1200", "7500", "7777")) {
+        val f21 = d5b.parseFrame(buildDf21Long(0x4840D6, sq))
+        check("DF21 112-bit squawk $sq", f21?.squawk == sq && f21?.icao == "4840D6" && f21?.df == 21, "got=${f21?.squawk}/${f21?.icao}/${f21?.df}")
+    }
+    val d5c = AdsbDecoder() // fresh decoder: ICAO never seen in DF17
+    check(
+        "DF21 112-bit from unknown ICAO unattributed (null)",
+        d5c.parseFrame(buildDf21Long(0xABCDEF, "1200")) == null
+    )
+    // Corrupted AP on a 112-bit DF21 must be rejected.
+    val bad21 = buildDf21Long(0x4840D6, "1200")
+    bad21[13] = (bad21[13].toInt() xor 0x01).toByte()
+    check("DF21 112-bit with bad AP rejected", d5b.parseFrame(bad21) == null)
+    // DF20 altitude: Q-bit 35000 ft, Gillham 12000 ft, metric 3008 m.
+    val f20q = d5b.parseFrame(buildDf20Long(0x4840D6, ac13FromAc12(qbitAc12(35000))))
+    check("DF20 112-bit altitude Q-bit 35000 ft", f20q?.altitudeFt == 35000 && f20q?.df == 20, "got=${f20q?.altitudeFt}/${f20q?.df}")
+    val f20g = d5b.parseFrame(buildDf20Long(0x4840D6, ac13FromAc12(gillhamAc12(12000))))
+    check("DF20 112-bit altitude Gillham 12000 ft", f20g?.altitudeFt == 12000, "got=${f20g?.altitudeFt}")
+    val f20m = d5b.parseFrame(buildDf20Long(0x4840D6, ac13FromAc12(3008) or 0x40))
+    check("DF20 112-bit altitude metric 3008 m -> 9868 ft", f20m?.altitudeFt == 9868, "got=${f20m?.altitudeFt}")
+    check(
+        "DF20 112-bit from unknown ICAO unattributed (null)",
+        d5c.parseFrame(buildDf20Long(0xABCDEF, ac13FromAc12(qbitAc12(35000)))) == null
+    )
+    // DF4 (short surveillance altitude reply): Q-bit 35000 ft.
+    val f4 = d5b.parseFrame(buildDf4(0x4840D6, ac13FromAc12(qbitAc12(35000))))
+    check("DF4 altitude Q-bit 35000 ft", f4?.altitudeFt == 35000 && f4?.df == 4, "got=${f4?.altitudeFt}/${f4?.df}")
+    check(
+        "DF4 from unknown ICAO unattributed (null)",
+        d5c.parseFrame(buildDf4(0xABCDEF, ac13FromAc12(qbitAc12(35000)))) == null
+    )
+    // 13-bit altitude field unit checks (decodeAc13Field directly).
+    check("AC13 Q-bit 35000 ft", AdsbDecoder.decodeAc13Field(ac13FromAc12(qbitAc12(35000))) == 35000)
+    check("AC13 Gillham 12000 ft", AdsbDecoder.decodeAc13Field(ac13FromAc12(gillhamAc12(12000))) == 12000)
+    check("AC13 metric 3008 m -> 9868 ft", AdsbDecoder.decodeAc13Field(ac13FromAc12(3008) or 0x40) == 9868)
+    check("AC13 M=1/Q=1 invalid -> null", AdsbDecoder.decodeAc13Field(ac13FromAc12(qbitAc12(35000)) or 0x40) == null)
+    check("AC13 all zero -> null", AdsbDecoder.decodeAc13Field(0) == null)
+
+    // ---------- 6. ATC lookup ----------
+    val atcHi = AtcLookup.estimate(30.35824, -85.79560, 35000)
+    check("ATC ECP 35000 ft -> Jacksonville Center", atcHi?.kind == "Center" && atcHi?.facility == "Jacksonville Center", "got=${atcHi?.facility} ${atcHi?.freqHz}")
+    check("ATC ECP 35000 ft -> ultra-high 120.325 MHz", atcHi?.freqHz == 120325000L, "got=${atcHi?.freqHz}")
+    val atcHi2 = AtcLookup.estimate(30.35824, -85.79560, 25000)
+    check("ATC ECP 25000 ft -> high 125.175 MHz", atcHi2?.freqHz == 125175000L, "got=${atcHi2?.freqHz}")
+    val atcTower = AtcLookup.estimate(30.35824, -85.79560, 2500)
+    check("ATC ECP 2500 ft -> Tower 118.95", atcTower?.kind == "Tower" && atcTower?.freqHz == 118950000L, "got=${atcTower?.kind} ${atcTower?.freqHz}")
+    val atcAppr = AtcLookup.estimate(30.35824, -85.79560, 8000)
+    check("ATC ECP 8000 ft -> Approach 125.2", atcAppr?.kind == "Approach" && atcAppr?.freqHz == 125200000L, "got=${atcAppr?.kind} ${atcAppr?.freqHz}")
+    check("ATC far outside coverage -> null", AtcLookup.estimate(0.0, 0.0, 35000) == null)
+    val atcZdc = AtcLookup.estimate(35.9, -78.8, 35000)
+    check("ATC Raleigh 35000 ft -> Washington Center", atcZdc?.facility == "Washington Center", "got=${atcZdc?.facility}")
+    check("ATC Jackson MS 35000 ft -> null (ZME not bundled)", AtcLookup.estimate(32.311, -90.076, 35000) == null)
+    val atcZhu = AtcLookup.estimate(30.67, -88.25, 30000)
+    check("ATC Mobile 30000 ft -> Houston Center", atcZhu?.facility == "Houston Center", "got=${atcZhu?.facility}")
+    val atcZma = AtcLookup.estimate(26.52, -81.75, 30000)
+    check("ATC Fort Myers 30000 ft -> Miami Center", atcZma?.facility == "Miami Center", "got=${atcZma?.facility}")
+
+    // ---------- 7. Tracker: sort, distance, bearing, detail text ----------
+    val tracker = AircraftTracker(SdrConfig.HOME_LAT, SdrConfig.HOME_LON)
+    val east = Aircraft(icao = "A00001", lat = 30.2139, lon = -84.6721, altFt = 35000, lastSeenMs = System.currentTimeMillis())
+    val near = Aircraft(icao = "A00002", callsign = "DAL1", lat = 30.3139, lon = -85.6721, altFt = 5000, lastSeenMs = System.currentTimeMillis())
+    tracker.onFrame(AdsbDecoder.AdsbFrame(icao = "A00001", df = 17, lat = 30.2139, lon = -84.6721, altitudeFt = 35000))
+    tracker.onFrame(AdsbDecoder.AdsbFrame(icao = "A00002", df = 17, callsign = "DAL1", lat = 30.3139, lon = -85.6721, altitudeFt = 5000))
+    val sorted = tracker.aircraft()
+    check("Tracker sorts nearest first", sorted.firstOrNull()?.icao == "A00002", "first=${sorted.firstOrNull()?.icao}")
+    checkNear("Distance 1 deg east ~51.9 nm", tracker.distanceNm(east) ?: 0.0, 51.9, 0.5)
+    checkNear("Bearing due east 90 deg", tracker.bearingDeg(east) ?: 0.0, 90.0, 0.5)
+    checkNear("Bearing due north 0 deg", tracker.bearingDeg(near) ?: 0.0, 0.0, 0.5)
+    val detail = aircraftDetailText(near, SdrConfig.HOME_LAT, SdrConfig.HOME_LON)
+    check("Detail text has callsign", detail.contains("DAL1"))
+    check("Detail text has ATC estimate line", detail.contains("ATC (ESTIMATE)"))
+    check("Detail text never invents squawk", detail.contains("Squawk: —"))
+    val detailEast = aircraftDetailText(east, SdrConfig.HOME_LAT, SdrConfig.HOME_LON)
+    check("Detail text high-altitude ECP area -> Jacksonville Center", detailEast.contains("Jacksonville Center"), detailEast.lines().last())
+    tracker.prune(System.currentTimeMillis() + 61_000L)
+    check("Prune drops aircraft unseen > 60 s", tracker.aircraft().isEmpty())
+
+    // ---------- 8. Demodulator: synthetic IQ for the KLM frame ----------
+    val d7 = AdsbDecoder()
+    val iq = synthIq(klm)
+    val decoded = d7.feedIq(iq, iq.size)
+    check("feedIq demodulates synthetic KLM frame", decoded.size == 1 && decoded[0].callsign == "KLM1023", "got=${decoded.map { it.callsign }}")
+    // Split-chunk: frame straddling two feedIq calls (carry buffer).
+    val d8 = AdsbDecoder()
+    val half = iq.size / 2
+    val part1 = d8.feedIq(iq.copyOfRange(0, half), half)
+    val part2 = d8.feedIq(iq.copyOfRange(half, iq.size), iq.size - half)
+    check("feedIq split chunk: nothing early, frame on 2nd call", part1.isEmpty() && part2.size == 1 && part2[0].callsign == "KLM1023", "p1=${part1.size} p2=${part2.map { it.callsign }}")
+    // Noise-only IQ decodes nothing.
+    val d9 = AdsbDecoder()
+    val noise = ByteArray(4096) { 127.toByte() }
+    check("feedIq noise-only decodes nothing", d9.feedIq(noise, noise.size).isEmpty())
+    // 112-bit DF21 through the IQ path (preamble + PPM + AP check).
+    val d7b = AdsbDecoder()
+    d7b.feedIq(synthIq(klm), 576) // registers ICAO 4840D6 via KLM
+    val iq21 = synthIq(buildDf21Long(0x4840D6, "7500"))
+    val dec21 = d7b.feedIq(iq21, iq21.size)
+    check("feedIq demodulates synthetic 112-bit DF21 squawk 7500", dec21.size == 1 && dec21[0].squawk == "7500" && dec21[0].df == 21, "got=${dec21.map { it.squawk }}")
+
+    // ---------- 9. DemoTraffic through the real IQ path ----------
+    val d10 = AdsbDecoder()
+    val t10 = AircraftTracker(SdrConfig.HOME_LAT, SdrConfig.HOME_LON)
+    DemoTraffic.start(d10, t10)
+    Thread.sleep(3500)
+    DemoTraffic.stop()
+    val demo = t10.aircraft()
+    check("DemoTraffic produces 6 aircraft", demo.size == 6, "got=${demo.size}")
+    check("Demo aircraft have positions", demo.all { it.lat != null && it.lon != null })
+    check("Demo aircraft have callsigns", demo.all { it.callsign != null }, demo.map { it.callsign }.toString())
+    check("Demo aircraft have altitudes", demo.all { it.altFt != null })
+    check("Demo aircraft have speeds", demo.all { it.speedKts != null }, demo.map { it.speedKts }.toString())
+    check("Demo aircraft have headings", demo.all { it.headingDeg != null })
+    check(
+        "Demo aircraft near home (<100 nm)",
+        demo.all { (t10.distanceNm(it) ?: 999.0) < 100.0 },
+        demo.map { "%.1f".format(t10.distanceNm(it) ?: -1.0) }.toString()
+    )
+    check("Demo aircraft have position trails (feedIq path)", demo.all { it.trail.size >= 2 }, demo.map { it.trail.size }.toString())
+    check("DemoTraffic stop terminates (no hang)", true)
+
+    println()
+    if (failures == 0) {
+        println("ALL TESTS PASSED")
+    } else {
+        println("$failures TEST(S) FAILED")
+    }
+    kotlin.system.exitProcess(if (failures == 0) 0 else 1)
+}
