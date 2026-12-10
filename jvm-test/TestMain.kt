@@ -434,6 +434,30 @@ fun main() {
     check("Demo aircraft have position trails (feedIq path)", demo.all { it.trail.size >= 2 }, demo.map { it.trail.size }.toString())
     check("DemoTraffic stop terminates (no hang)", true)
 
+    // ---------- 10. Demo ATC phrase book (v1.2) ----------
+    check("expandCallsign DAL1234", AtcPhraseBook.expandCallsign("DAL1234") == "Delta 1 2 3 4", AtcPhraseBook.expandCallsign("DAL1234"))
+    check("expandCallsign AAL567", AtcPhraseBook.expandCallsign("AAL567") == "American 5 6 7", AtcPhraseBook.expandCallsign("AAL567"))
+    check("expandCallsign SWA4321", AtcPhraseBook.expandCallsign("SWA4321") == "Southwest 4 3 2 1", AtcPhraseBook.expandCallsign("SWA4321"))
+    check("expandCallsign UAL890", AtcPhraseBook.expandCallsign("UAL890") == "United 8 9 0", AtcPhraseBook.expandCallsign("UAL890"))
+    check("expandCallsign FFT1357", AtcPhraseBook.expandCallsign("FFT1357") == "Frontier 1 3 5 7", AtcPhraseBook.expandCallsign("FFT1357"))
+    check("expandCallsign JBU2468", AtcPhraseBook.expandCallsign("JBU2468") == "JetBlue 2 4 6 8", AtcPhraseBook.expandCallsign("JBU2468"))
+    check("expandCallsign unknown code spelled", AtcPhraseBook.expandCallsign("N12345") == "N 1 2 3 4 5", AtcPhraseBook.expandCallsign("N12345"))
+    check("spellDigits 350", AtcPhraseBook.spellDigits(350) == "three five zero", AtcPhraseBook.spellDigits(350))
+    check("spellAltitudeFt 3000", AtcPhraseBook.spellAltitudeFt(3000) == "three thousand", AtcPhraseBook.spellAltitudeFt(3000))
+    check("spellAltitudeFt 10000", AtcPhraseBook.spellAltitudeFt(10000) == "one zero thousand", AtcPhraseBook.spellAltitudeFt(10000))
+    val tx1 = AtcPhraseBook.buildTransmission(listOf("DAL1234"), java.util.Random(42))
+    check("buildTransmission uses the aircraft callsign", tx1.isNotBlank() && tx1.contains("Delta"), tx1)
+    val txEmpty = AtcPhraseBook.buildTransmission(emptyList(), java.util.Random(7))
+    check("buildTransmission with no callsigns still speaks", txEmpty.isNotBlank(), txEmpty)
+    val txA = AtcPhraseBook.buildTransmission(listOf("DAL1234"), java.util.Random(123))
+    val txB = AtcPhraseBook.buildTransmission(listOf("DAL1234"), java.util.Random(123))
+    check("buildTransmission deterministic for a seeded Random", txA == txB, txA)
+    var txBlank = false
+    for (seed in 0 until 20) {
+        if (AtcPhraseBook.buildTransmission(listOf("DAL1234", "AAL567"), java.util.Random(seed.toLong())).isBlank()) txBlank = true
+    }
+    check("buildTransmission never blank over 20 seeds", !txBlank)
+
     println()
     if (failures == 0) {
         println("ALL TESTS PASSED")
