@@ -30,12 +30,19 @@ import kotlin.math.roundToInt
  * same region in the other.
  *
  * - Zoom: pinch (ScaleGestureDetector) or [zoomIn]/[zoomOut] (1x–16x).
- *   Zooming re-centers on the pinch focal point, or on the tuned frequency
- *   for the buttons. Zooming out to 1x returns to the full span.
+ *   v1.7: every zoom is anchored on the TUNED frequency — it keeps
+ *   its on-screen position while the span changes. Zooming out to
+ *   1x returns to the full span.
  * - Tap-to-focus (v1.3): a tap focuses the view on the tapped frequency
  *   (span halves, centred on the tap) and tunes there. The focus is
  *   confirmed after the double-tap timeout, so a double-tap can cancel it
  *   and reset to the full span instead. A drag tunes without changing zoom.
+ * - v1.7: a vertical scroll never changes the frequency. The tap tune
+ *   is deferred to ACTION_UP (a clean tap), and a drag only tunes
+ *   once it is clearly horizontal ([GestureClassify]) — a mostly-
+ *   vertical gesture is handed to the parent ScrollView and never
+ *   touches the frequency. Pinch zoom stays; a horizontal drag
+ *   still tunes.
  * - Tap on a spike (v1.5): a tap within ~14 px of an identified peak
  *   SNAPS the tune to the peak's exact frequency, so a finger slightly
  *   off a narrow spike still lands on it. Tapping empty space tunes to
@@ -61,14 +68,12 @@ class WaterfallView @JvmOverloads constructor(
         private const val COLS = 512
         private const val ROWS = 200
         private const val MAX_LABELS = 4
-        /** A tap moves less than this (px) — more is a drag. */
-        private const val TAP_MAX_MOVE_PX = 10f
         /** A tap lifts within this (ms) — longer is a drag / long-press. */
         private const val TAP_MAX_DURATION_MS = 300L
     }
 
     /** Called when the user taps/drags the waterfall to retune. [Boolean]
-     *  is true for a tap-jump (ACTION_DOWN: re-centre if off-screen or
+     *  is true for a tap-jump (clean tap: re-centre if off-screen or
      *  near the edge) and false for a drag (tune without re-centring). */
     var onTuneRequested: ((Long, Boolean) -> Unit)? = null
 
@@ -95,20 +100,32 @@ class WaterfallView @JvmOverloads constructor(
     var span: ViewSpan = ViewSpan()
 
     // Tap / drag / long-press tracking (v1.3 research refinements).
-    // A tap counts only if the finger moves less than TAP_MAX_MOVE_PX and
-    // lifts within TAP_MAX_DURATION_MS; anything further/longer is a drag
-    // (tune only, never a focus jump). A tap tunes immediately on DOWN
-    // (existing behaviour); the focus is scheduled on UP and confirmed
-    // after the double-tap timeout, so a second tap in time can cancel it
-    // and reset the zoom instead. A long-press (~500 ms, still within the
-    // tap movement) is quick tune & zoom: it focuses immediately.
+    // A tap counts only if the finger stays within the touch slop and
+    // lifts within TAP_MAX_DURATION_MS; anything further/longer is a
+    // drag (tune only, never a focus jump). v1.7: the tap tune is
+    // DEFERRED to ACTION_UP — tuning on DOWN retuned even when the
+    // gesture turned out to be a vertical scroll. A drag only tunes
+    // once GestureClassify says it is clearly horizontal; a mostly-
+    // vertical gesture is a scroll (handed to the parent ScrollView,
+    // never tunes). The focus is scheduled on UP and confirmed after
+    // the double-tap timeout, so a second tap in time can cancel it
+    // and reset the zoom instead. A long-press (~500 ms, still within
+    // the tap movement) is quick tune & zoom: it tunes + focuses
+    // immediately.
     private val doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout()
     private val doubleTapSlop = ViewConfiguration.get(context).scaledDoubleTapSlop
     private val longPressTimeout = ViewConfiguration.getLongPressTimeout()
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private var downX = 0f
     private var downY = 0f
     private var downTimeMs = 0L
     private var movedBeyondTap = false
+    /** v1.7: gesture classification so far (see [GestureClassify]). */
+    private var dragKind = GestureClassify.DragKind.UNDECIDED
+    /** v1.7: true once the gesture classified as a horizontal tune drag. */
+    private var dragTuning = false
+    /** v1.7: true once the gesture classified as a vertical scroll. */
+    private var scrollGesture = false
     private var lastTapUpTimeMs = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
@@ -121,6 +138,9 @@ class WaterfallView @JvmOverloads constructor(
         if (!movedBeyondTap && !chevronTap) {
             longPressFired = true
             removeCallbacks(focusRunnable)
+            // v1.7: the DOWN no longer tunes (deferred tune), so the
+            // long-press tunes here, then focuses (quick tune & zoom).
+            tuneAtFreq(tapFreqHz, jump = true)
             onFocusRequested?.invoke(tapFreqHz)
         }
     }
@@ -185,17 +205,20 @@ class WaterfallView @JvmOverloads constructor(
             // A pinch supersedes any pending tap focus / long-press.
             removeCallbacks(focusRunnable)
             removeCallbacks(longPressRunnable)
+            // v1.7: the DOWN no longer disallows parent interception
+            // (a vertical scroll must reach the ScrollView), so a
+            // pinch claims the gesture here instead.
+            parent?.requestDisallowInterceptTouchEvent(true)
             return true
         }
 
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             if (span.sampleRateHz <= 0 || width <= 0) return true
-            // M12: keep the pinch focal point pinned to the same frequency.
-            // The focal frequency is measured on the OLD span; the new
-            // centre is computed with the NEW span inside ViewSpan.
+            // v1.7: pinch is anchored on the TUNED frequency (ViewSpan
+            // keeps it at the same on-screen position); the focal
+            // point only sets the scale, it no longer pins the zoom.
             removeCallbacks(focusRunnable)
-            val focalFreq = span.xToFreq(detector.focusX, width)
-            span.pinchTo(detector.scaleFactor, focalFreq, detector.focusX, width)
+            span.pinchTo(detector.scaleFactor, tunedFreqHz)
             return true
         }
     })
@@ -244,7 +267,7 @@ class WaterfallView @JvmOverloads constructor(
 
     /** Zoom out one step (/2); reaching 1x returns to the full span. */
     fun zoomOut() {
-        span.zoomOut()
+        span.zoomOut(tunedFreqHz)
     }
 
     /** Return to the full span (1x). */
@@ -269,6 +292,11 @@ class WaterfallView @JvmOverloads constructor(
 
     // ---- touch: tap focuses + tunes, drag tunes, pinch zooms,
     //      long-press quick-tunes + zooms, chevron re-centres ----
+    // v1.7: a vertical scroll never changes the frequency. The DOWN
+    // does NOT tune and does NOT disallow parent interception — the
+    // tap tune is deferred to a clean UP, and a drag only tunes once
+    // GestureClassify says it is clearly horizontal. A mostly-
+    // vertical gesture is handed to the parent ScrollView.
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(event)
@@ -279,12 +307,14 @@ class WaterfallView @JvmOverloads constructor(
                 // superseded by this new gesture.
                 removeCallbacks(focusRunnable)
                 removeCallbacks(longPressRunnable)
-                parent?.requestDisallowInterceptTouchEvent(true)
                 val now = event.eventTime
                 downX = event.x
                 downY = event.y
                 downTimeMs = now
                 movedBeyondTap = false
+                dragKind = GestureClassify.DragKind.UNDECIDED
+                dragTuning = false
+                scrollGesture = false
                 longPressFired = false
                 // The re-centre chevron (shown when the tuned frequency is
                 // off-screen) eats the tap: no tune, no focus, no long-press.
@@ -296,29 +326,53 @@ class WaterfallView @JvmOverloads constructor(
                 val isDoubleTap = now - lastTapUpTimeMs <= doubleTapTimeout &&
                     kotlin.math.hypot(event.x - lastTapX, event.y - lastTapY) <= doubleTapSlop
                 suppressFocus = isDoubleTap
-                // Capture the tapped frequency BEFORE tuning re-centres the
-                // span: this is the frequency the focus must centre on.
-                // v1.5: snap to a nearby identified peak first, so a tap
-                // on a spike tunes to the spike's exact frequency.
+                // Capture the tapped frequency: this is the frequency a
+                // clean tap (UP) or a long-press tunes to. v1.5: snap to
+                // a nearby identified peak first, so a tap on a spike
+                // tunes to the spike's exact frequency.
                 tapFreqHz = SignalIdentifier.snapToPeak(
                     xToFreq(event.x), signals, viewLowHz(), viewSpanHz(), width
                 )
-                tuneAtFreq(tapFreqHz, jump = true)
-                if (isDoubleTap) onResetZoomRequested?.invoke()
-                else postDelayed(longPressRunnable, longPressTimeout.toLong())
+                // A double-tap is two quick in-place contacts, never a
+                // scroll: tune immediately and reset the zoom, as before.
+                if (isDoubleTap) {
+                    tuneAtFreq(tapFreqHz, jump = true)
+                    onResetZoomRequested?.invoke()
+                } else {
+                    postDelayed(longPressRunnable, longPressTimeout.toLong())
+                }
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!movedBeyondTap &&
-                    kotlin.math.hypot(event.x - downX, event.y - downY) > TAP_MAX_MOVE_PX
-                ) {
-                    movedBeyondTap = true
-                    removeCallbacks(longPressRunnable)
-                    // Dragging off the chevron turns the gesture into a
-                    // normal drag-tune.
-                    chevronTap = false
+                if (!movedBeyondTap) {
+                    dragKind = GestureClassify.classify(
+                        event.x - downX, event.y - downY, touchSlop
+                    )
+                    when (dragKind) {
+                        GestureClassify.DragKind.TUNE -> {
+                            movedBeyondTap = true
+                            dragTuning = true
+                            removeCallbacks(longPressRunnable)
+                            // Dragging off the chevron turns the gesture
+                            // into a normal drag-tune.
+                            chevronTap = false
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        GestureClassify.DragKind.SCROLL -> {
+                            movedBeyondTap = true
+                            scrollGesture = true
+                            removeCallbacks(longPressRunnable)
+                            chevronTap = false
+                            // Hand the gesture to the parent ScrollView;
+                            // the frequency is never touched.
+                            parent?.requestDisallowInterceptTouchEvent(false)
+                        }
+                        GestureClassify.DragKind.UNDECIDED -> {
+                            // Still inside the slop: wait for more movement.
+                        }
+                    }
                 }
-                if (!chevronTap) tuneAt(event.x, jump = false)
+                if (dragTuning && !chevronTap) tuneAt(event.x, jump = false)
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -334,9 +388,12 @@ class WaterfallView @JvmOverloads constructor(
                             span.followTuned(tunedFreqHz, FollowRule.HARD_CENTRE)
                         }
                     } else if (!movedBeyondTap && !longPressFired && liftedInTime) {
-                        // A tap: record it so a quick second tap counts as
-                        // a double-tap, and schedule the focus after the
+                        // A clean tap: tune NOW (deferred from DOWN, so
+                        // a scroll that started here never retuned),
+                        // record it so a quick second tap counts as a
+                        // double-tap, and schedule the focus after the
                         // double-tap timeout so a double-tap can cancel it.
+                        tuneAtFreq(tapFreqHz, jump = true)
                         lastTapUpTimeMs = event.eventTime
                         lastTapX = event.x
                         lastTapY = event.y
@@ -344,14 +401,17 @@ class WaterfallView @JvmOverloads constructor(
                             postDelayed(focusRunnable, doubleTapTimeout.toLong())
                         }
                     } else {
-                        // A drag or a long-press is never the first half
-                        // of a double-tap.
+                        // A drag, a scroll or a long-press is never the
+                        // first half of a double-tap.
                         lastTapUpTimeMs = 0L
                     }
                 }
                 suppressFocus = false
                 chevronTap = false
                 longPressFired = false
+                dragKind = GestureClassify.DragKind.UNDECIDED
+                dragTuning = false
+                scrollGesture = false
                 return true
             }
         }

@@ -22,6 +22,15 @@ import kotlin.math.sin
  * real signals are at absolute frequencies.) Tuning across a grid
  * boundary moves the scene to the new block, like tuning to a new
  * part of a real band.
+ * v1.7: the grid anchor is FROZEN for the session ([anchorFor]) —
+ * the v1.5 grid fixed the spike-moving problem inside one block but
+ * NOT across a block boundary: the FM station sits at anchor
+ * -200 kHz, and tapping it sets the centre to anchor -200 kHz,
+ * which is in the block BELOW, so the anchor dropped 250 kHz and the
+ * station jumped 250 kHz further left on every tap — it could never
+ * be caught. Now the anchor only moves when the centre goes more
+ * than half a span away from it (a genuinely new part of the band),
+ * so tapping any station tunes to it and it stays there.
  * Amplitudes drift slowly (10–25 s periods) so the waterfall visibly
  * breathes instead of sitting static.
  *
@@ -55,6 +64,45 @@ class DemoIqSource(
         /** Absolute frequency of a demo station (anchor + its offset). */
         fun stationHzFor(centerHz: Long, offsetHz: Double): Long =
             anchorHzFor(centerHz) + offsetHz.toLong()
+
+        /** Absolute frequency of a demo station from a frozen anchor. */
+        fun stationHzForAnchor(anchorHz: Long, offsetHz: Double): Long =
+            anchorHz + offsetHz.toLong()
+
+        /**
+         * v1.7: true when the centre has moved so far from the frozen
+         * anchor that the anchor's stations are off-screen — more
+         * than half a span away. Pure; the JVM suite tests the
+         * freeze/re-anchor boundary for both span widths.
+         */
+        fun shouldReanchor(anchorHz: Long, centerHz: Long, spanHz: Long): Boolean =
+            kotlin.math.abs(centerHz - anchorHz) > spanHz / 2
+    }
+
+    /**
+     * v1.7: the session anchor. Frozen on first use (from the grid
+     * point at/below the centre) and kept until the centre moves
+     * more than half a span away, when it re-freezes at the new
+     * centre's grid point. Tapping a station moves the centre by at
+     * most ~200 kHz — far inside half a span — so the station never
+     * moves under the tap. -1 = not frozen yet.
+     */
+    @Volatile
+    private var frozenAnchorHz: Long = -1L
+
+    /**
+     * Anchor for a tuned centre under the v1.7 freeze rule: the
+     * frozen anchor while the centre stays within half a span of it,
+     * else the grid point at/below the new centre (re-frozen).
+     */
+    fun anchorFor(centerHz: Long, spanHz: Int): Long {
+        val frozen = frozenAnchorHz
+        if (frozen >= 0L && !shouldReanchor(frozen, centerHz, spanHz.toLong())) {
+            return frozen
+        }
+        val fresh = anchorHzFor(centerHz)
+        frozenAnchorHz = fresh
+        return fresh
     }
 
     @Volatile
@@ -79,9 +127,10 @@ class DemoIqSource(
     private var phaseTone = 0.0
     private val rng = java.util.Random(0x5EEDL)
 
-    /** Retune the simulated scene. v1.5: the stations stay at their
-     *  absolute (grid-anchored) frequencies while the centre moves
-     *  inside one 250 kHz block; only a block crossing moves them. */
+    /** Retune the simulated scene. v1.7: the stations stay at their
+     *  absolute (frozen-anchor) frequencies while the centre moves
+     *  within half a span of the anchor; only a far retune (more
+     *  than half a span) re-anchors the scene to the new area. */
     fun setCenterFrequencyHz(hz: Long) {
         centerFreqHz = hz
     }
@@ -154,10 +203,11 @@ class DemoIqSource(
     private fun generateBlock(buffer: ByteArray, rate: Int) {
         val fs = rate.toDouble()
         val twoPi = 2.0 * PI
-        // v1.5: stations are anchored to the 250 kHz grid, so their
-        // ABSOLUTE frequencies do not move when the centre moves inside
-        // one grid block. The oscillators run at (station - centre).
-        val anchor = anchorHzFor(centerFreqHz)
+        // v1.7: stations are anchored to the FROZEN session anchor
+        // ([anchorFor]), so their ABSOLUTE frequencies do not move
+        // when the centre moves within half a span. The oscillators
+        // run at (station - centre).
+        val anchor = anchorFor(centerFreqHz, rate)
         val fmCenterHz = anchor + FM_OFFSET_HZ - centerFreqHz
         val amCenterHz = anchor + AM_OFFSET_HZ - centerFreqHz
         val toneCenterHz = anchor + TONE_OFFSET_HZ - centerFreqHz

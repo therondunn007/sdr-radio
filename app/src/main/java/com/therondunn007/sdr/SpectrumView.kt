@@ -29,14 +29,18 @@ import kotlin.math.max
  *
  * Touch (v1.3, identical to the waterfall): a tap focuses the view on the
  * tapped frequency (span halves, centred on the tap) and tunes there; a
- * drag tunes without changing zoom; pinch zooms with the focal frequency
- * pinned under the fingers; a long-press is quick tune & zoom; a
- * double-tap returns to the full span. A tap counts only if the finger
- * moves less than 10 px and lifts within 300 ms. When the tuned frequency
- * leaves the visible span, a tappable ◀ / ▶ chevron at the edge
- * re-centres on it. v1.5: a tap within ~14 px of an identified peak
- * snaps the tune to the peak's exact frequency (same as the waterfall);
- * the activity feeds this view the identified signals via [setSignals].
+ * drag tunes without changing zoom; pinch zooms anchored on the tuned
+ * frequency (v1.7 — the focal point no longer pins the zoom); a
+ * long-press is quick tune & zoom; a double-tap returns to the full
+ * span. A tap counts only if the finger stays within the touch slop
+ * and lifts within 300 ms. v1.7: a vertical scroll never changes the
+ * frequency — the tap tune is deferred to ACTION_UP and a drag only
+ * tunes once it is clearly horizontal ([GestureClassify]). When the
+ * tuned frequency leaves the visible span, a tappable ◀ / ▶ chevron
+ * at the edge re-centres on it. v1.5: a tap within ~14 px of an
+ * identified peak snaps the tune to the peak's exact frequency (same
+ * as the waterfall); the activity feeds this view the identified
+ * signals via [setSignals].
  *
  * Threading: [updateSpectrum] may be called from the DSP thread. It copies
  * the magnitudes and uses [postInvalidate], so no caller-side locking is
@@ -48,8 +52,6 @@ class SpectrumView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     companion object {
-        /** A tap moves less than this (px) — more is a drag. */
-        private const val TAP_MAX_MOVE_PX = 10f
         /** A tap lifts within this (ms) — longer is a drag / long-press. */
         private const val TAP_MAX_DURATION_MS = 300L
     }
@@ -60,8 +62,8 @@ class SpectrumView @JvmOverloads constructor(
     private val dbMax = -10f
 
     /** Called when the user taps/drags to retune. [Boolean] is true for a
-     *  tap-jump (re-centre if off-screen or near the edge) and false for a
-     *  drag (tune without re-centring). */
+     *  tap-jump (clean tap: re-centre if off-screen or near the edge)
+     *  and false for a drag (tune without re-centring). */
     var onTuneRequested: ((Long, Boolean) -> Unit)? = null
 
     /** Called when a tap (or long-press) is confirmed: focus on [Long]. */
@@ -93,13 +95,23 @@ class SpectrumView @JvmOverloads constructor(
     }
 
     // Tap / drag / long-press tracking — same model as WaterfallView.
+    // v1.7: the tap tune is deferred to ACTION_UP and a drag only
+    // tunes once GestureClassify says it is clearly horizontal, so a
+    // vertical scroll never changes the frequency (see WaterfallView).
     private val doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout()
     private val doubleTapSlop = ViewConfiguration.get(context).scaledDoubleTapSlop
     private val longPressTimeout = ViewConfiguration.getLongPressTimeout()
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private var downX = 0f
     private var downY = 0f
     private var downTimeMs = 0L
     private var movedBeyondTap = false
+    /** v1.7: gesture classification so far (see [GestureClassify]). */
+    private var dragKind = GestureClassify.DragKind.UNDECIDED
+    /** v1.7: true once the gesture classified as a horizontal tune drag. */
+    private var dragTuning = false
+    /** v1.7: true once the gesture classified as a vertical scroll. */
+    private var scrollGesture = false
     private var lastTapUpTimeMs = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
@@ -112,6 +124,9 @@ class SpectrumView @JvmOverloads constructor(
         if (!movedBeyondTap && !chevronTap) {
             longPressFired = true
             removeCallbacks(focusRunnable)
+            // v1.7: the DOWN no longer tunes (deferred tune), so the
+            // long-press tunes here, then focuses (quick tune & zoom).
+            tuneAtFreq(tapFreqHz, jump = true)
             onFocusRequested?.invoke(tapFreqHz)
         }
     }
@@ -121,14 +136,19 @@ class SpectrumView @JvmOverloads constructor(
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             removeCallbacks(focusRunnable)
             removeCallbacks(longPressRunnable)
+            // v1.7: the DOWN no longer disallows parent interception
+            // (a vertical scroll must reach the ScrollView), so a
+            // pinch claims the gesture here instead.
+            parent?.requestDisallowInterceptTouchEvent(true)
             return true
         }
 
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             if (span.sampleRateHz <= 0 || width <= 0) return true
             removeCallbacks(focusRunnable)
-            val focalFreq = span.xToFreq(detector.focusX, width)
-            span.pinchTo(detector.scaleFactor, focalFreq, detector.focusX, width)
+            // v1.7: pinch is anchored on the TUNED frequency; the
+            // focal point only sets the scale.
+            span.pinchTo(detector.scaleFactor, tunedFreqHz)
             return true
         }
     })
@@ -189,6 +209,10 @@ class SpectrumView @JvmOverloads constructor(
 
     // ---- touch: tap focuses + tunes, drag tunes, pinch zooms,
     //      long-press quick-tunes + zooms, chevron re-centres ----
+    // v1.7: a vertical scroll never changes the frequency. The DOWN
+    // does NOT tune and does NOT disallow parent interception — the
+    // tap tune is deferred to a clean UP, and a drag only tunes once
+    // GestureClassify says it is clearly horizontal.
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(event)
@@ -197,12 +221,14 @@ class SpectrumView @JvmOverloads constructor(
             MotionEvent.ACTION_DOWN -> {
                 removeCallbacks(focusRunnable)
                 removeCallbacks(longPressRunnable)
-                parent?.requestDisallowInterceptTouchEvent(true)
                 val now = event.eventTime
                 downX = event.x
                 downY = event.y
                 downTimeMs = now
                 movedBeyondTap = false
+                dragKind = GestureClassify.DragKind.UNDECIDED
+                dragTuning = false
+                scrollGesture = false
                 longPressFired = false
                 chevronTap = chevronRect()?.contains(event.x, event.y) == true
                 if (chevronTap) {
@@ -218,20 +244,44 @@ class SpectrumView @JvmOverloads constructor(
                     span.xToFreq(event.x, width), signals,
                     span.viewLowHz(), span.viewSpanHz(), width
                 )
-                tuneAtFreq(tapFreqHz, jump = true)
-                if (isDoubleTap) onResetZoomRequested?.invoke()
-                else postDelayed(longPressRunnable, longPressTimeout.toLong())
+                // A double-tap is two quick in-place contacts, never a
+                // scroll: tune immediately and reset the zoom, as before.
+                if (isDoubleTap) {
+                    tuneAtFreq(tapFreqHz, jump = true)
+                    onResetZoomRequested?.invoke()
+                } else {
+                    postDelayed(longPressRunnable, longPressTimeout.toLong())
+                }
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!movedBeyondTap &&
-                    kotlin.math.hypot(event.x - downX, event.y - downY) > TAP_MAX_MOVE_PX
-                ) {
-                    movedBeyondTap = true
-                    removeCallbacks(longPressRunnable)
-                    chevronTap = false
+                if (!movedBeyondTap) {
+                    dragKind = GestureClassify.classify(
+                        event.x - downX, event.y - downY, touchSlop
+                    )
+                    when (dragKind) {
+                        GestureClassify.DragKind.TUNE -> {
+                            movedBeyondTap = true
+                            dragTuning = true
+                            removeCallbacks(longPressRunnable)
+                            chevronTap = false
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        GestureClassify.DragKind.SCROLL -> {
+                            movedBeyondTap = true
+                            scrollGesture = true
+                            removeCallbacks(longPressRunnable)
+                            chevronTap = false
+                            // Hand the gesture to the parent ScrollView;
+                            // the frequency is never touched.
+                            parent?.requestDisallowInterceptTouchEvent(false)
+                        }
+                        GestureClassify.DragKind.UNDECIDED -> {
+                            // Still inside the slop: wait for more movement.
+                        }
+                    }
                 }
-                if (!chevronTap) tuneAt(event.x, jump = false)
+                if (dragTuning && !chevronTap) tuneAt(event.x, jump = false)
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -245,6 +295,9 @@ class SpectrumView @JvmOverloads constructor(
                             span.followTuned(tunedFreqHz, FollowRule.HARD_CENTRE)
                         }
                     } else if (!movedBeyondTap && !longPressFired && liftedInTime) {
+                        // A clean tap: tune NOW (deferred from DOWN, so
+                        // a scroll that started here never retuned).
+                        tuneAtFreq(tapFreqHz, jump = true)
                         lastTapUpTimeMs = event.eventTime
                         lastTapX = event.x
                         lastTapY = event.y
@@ -258,6 +311,9 @@ class SpectrumView @JvmOverloads constructor(
                 suppressFocus = false
                 chevronTap = false
                 longPressFired = false
+                dragKind = GestureClassify.DragKind.UNDECIDED
+                dragTuning = false
+                scrollGesture = false
                 return true
             }
         }

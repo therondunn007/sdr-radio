@@ -25,6 +25,15 @@ import kotlin.math.min
  *   frequency, preset, bookmark or ATC jump ([FollowRule.HARD_CENTRE])
  *   hard-centres. [offScreenDirection] tells the views when to show the
  *   tappable re-centre chevron.
+ * - Zoom anchoring (v1.7): every zoom (buttons or pinch) keeps the
+ *   TUNED frequency at the same on-screen position (same fraction
+ *   across the view) while the span changes. If the tuned frequency
+ *   is off-screen when a zoom starts, the view re-centres on it
+ *   first and then zooms around it. Zooming never moves the tuned
+ *   frequency; only a tap elsewhere does (tap-to-focus). The pinch
+ *   focal point no longer pins the zoom — the tuned frequency is
+ *   the anchor (v1.3 pinned the focal frequency, which let the view
+ *   drift away from the frequency being listened to).
  * - Double-tap / zoom-out: [resetZoom] returns to the full band span.
  *
  * Threading: fields are read on the draw thread and written from the UI
@@ -167,20 +176,52 @@ class ViewSpan {
         notifyChanged()
     }
 
-    /** Zoom in one step (x2), centred on the tuned frequency. */
+    /**
+     * v1.7 — zoom anchor: the centre that keeps [tunedFreqHz] at the
+     * same fraction across the view when the span becomes
+     * [newSpanHz]. The fraction is measured on the CURRENT span; if
+     * the tuned frequency is off-screen, the fraction is 1/2 (the
+     * view re-centres on it first, then zooms around it). The clamp
+     * may shift the centre at the edges of the full span, where the
+     * fraction cannot be preserved exactly.
+     */
+    private fun anchoredCenterHz(tunedFreqHz: Long, newSpanHz: Long): Long {
+        val oldSpan = viewSpanHz()
+        if (oldSpan <= 0L || newSpanHz <= 0L) return tunedFreqHz
+        val frac = if (contains(tunedFreqHz)) {
+            (tunedFreqHz - viewLowHz()).toFloat() / oldSpan.toFloat()
+        } else 0.5f
+        return (tunedFreqHz - (frac * newSpanHz).toLong() + newSpanHz / 2)
+            .coerceAtLeast(0L)
+    }
+
+    /** Zoom in one step (x2), keeping the tuned frequency at the same
+     *  on-screen position (v1.7 anchor). The anchored centre is
+     *  computed BEFORE the factor changes — the fraction is measured
+     *  on the OLD span. */
     fun zoomIn(tunedFreqHz: Long) {
         if (sampleRateHz <= 0) return
-        zoomFactor = min(MAX_ZOOM, zoomFactor * FOCUS_ZOOM_STEP)
-        zoomCenterHz = tunedFreqHz
+        val newFactor = min(MAX_ZOOM, zoomFactor * FOCUS_ZOOM_STEP)
+        val newSpanHz = (sampleRateHz / newFactor).toLong().coerceAtLeast(1L)
+        val newCenter = anchoredCenterHz(tunedFreqHz, newSpanHz)
+        zoomFactor = newFactor
+        zoomCenterHz = newCenter
         clampZoomCenter()
         notifyChanged()
     }
 
-    /** Zoom out one step (/2); reaching 1x returns to the full span. */
-    fun zoomOut() {
+    /** Zoom out one step (/2), keeping the tuned frequency at the same
+     *  on-screen position (v1.7 anchor); reaching 1x returns to the
+     *  full span centred on the tuned frequency. */
+    fun zoomOut(tunedFreqHz: Long) {
         if (sampleRateHz <= 0) return
-        zoomFactor = (zoomFactor / FOCUS_ZOOM_STEP).coerceAtLeast(MIN_ZOOM)
-        if (zoomFactor <= MIN_ZOOM) zoomCenterHz = baseCenterHz
+        if (zoomFactor <= MIN_ZOOM) return
+        val newFactor = (zoomFactor / FOCUS_ZOOM_STEP).coerceAtLeast(MIN_ZOOM)
+        val newSpanHz = (sampleRateHz / newFactor).toLong().coerceAtLeast(1L)
+        val newCenter = if (newFactor <= MIN_ZOOM) baseCenterHz
+            else anchoredCenterHz(tunedFreqHz, newSpanHz)
+        zoomFactor = newFactor
+        zoomCenterHz = newCenter
         clampZoomCenter()
         notifyChanged()
     }
@@ -193,18 +234,22 @@ class ViewSpan {
     }
 
     /**
-     * Pinch zoom: [scaleFactor] is the gesture's scale multiplier applied
-     * to the current zoom factor. [focalFreqHz] is the frequency under the
-     * pinch focal point, measured on the OLD span by the caller; it stays
-     * pinned to the same screen x after the zoom.
+     * Pinch zoom (v1.7): [scaleFactor] is the gesture's scale
+     * multiplier applied to the current zoom factor. The zoom is
+     * anchored on the TUNED frequency ([tunedFreqHz]) — it keeps its
+     * on-screen position while the span changes (same rule as the
+     * +/- buttons). The pinch focal point only sets the scale, not
+     * the anchor: pinching anywhere must not drag the view away from
+     * the frequency being listened to.
      */
-    fun pinchTo(scaleFactor: Float, focalFreqHz: Long, focusX: Float, width: Int) {
-        if (sampleRateHz <= 0 || width <= 0) return
+    fun pinchTo(scaleFactor: Float, tunedFreqHz: Long) {
+        if (sampleRateHz <= 0) return
         val newFactor = (zoomFactor * scaleFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
         val newSpanHz = (sampleRateHz / newFactor).toLong().coerceAtLeast(1L)
+        val newCenter = if (newFactor <= MIN_ZOOM) baseCenterHz else
+            anchoredCenterHz(tunedFreqHz, newSpanHz)
         zoomFactor = newFactor
-        zoomCenterHz = if (newFactor <= MIN_ZOOM) baseCenterHz else
-            focalFreqHz + ((0.5f - focusX / width.toFloat()) * newSpanHz.toFloat()).toLong()
+        zoomCenterHz = newCenter
         clampZoomCenter()
         notifyChanged()
     }

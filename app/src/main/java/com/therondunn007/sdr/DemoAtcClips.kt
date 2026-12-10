@@ -101,6 +101,62 @@ object DemoAtcClips {
         else -> false
     }
 
+    // ---------- v1.7: mode-first category + mode bands ----------
+    //
+    // The v1.6 overlap survived the MODE button because the category
+    // was frequency-only: tapping FM while tuned to 121.5 MHz left the
+    // frequency (and therefore the category) unchanged, so the router
+    // saw NO_CHANGE and the ATC clips kept playing under the FM
+    // demodulator. The category is now mode first, then frequency:
+    // the demodulator defines what you are listening to, the
+    // frequency refines it within the mode.
+    //
+    //   - ADS-B mode is always silent (data only), whatever the
+    //     frequency.
+    //   - FM mode on an airband frequency (reached by dragging, or
+    //     before a mode-button retune) plays FM music, not ATC
+    //     clips: the demodulator is FM, and ATC chatter belongs to
+    //     the AM demodulator. Every other FM-mode frequency keeps
+    //     its band mapping (NOAA / ham / FM / shortwave).
+    //   - AM mode keeps the plain frequency mapping (airband kind,
+    //     shortwave, FM/NOAA/ham by band) — the v1.5 drag behaviour
+    //     Theron confirmed working is unchanged there.
+    /**
+     * Clip category for a (mode, frequency) pair. [modeName] is
+     * "AM" / "FM" / "ADSB" (RadioMode.name). */
+    fun categoryForMode(modeName: String, freqHz: Long): Category = when (modeName) {
+        "ADSB" -> Category.NONE
+        "FM" -> if (freqHz in 118_000_000L..137_000_000L) Category.FM
+            else categoryForFrequencyHz(freqHz)
+        else -> categoryForFrequencyHz(freqHz)
+    }
+
+    /**
+     * Home frequency for a mode — where the mode button tunes when
+     * the current frequency is outside the mode's bands (a band
+     * switch, like a preset): AM parks on 121.5 MHz, FM on 98.1 MHz.
+     */
+    fun homeFrequencyHz(modeName: String): Long = when (modeName) {
+        "FM" -> 98_100_000L
+        else -> 121_500_000L
+    }
+
+    /**
+     * True when [freqHz] is in a band the mode's demodulator covers.
+     * AM covers airband (118–137 MHz) and shortwave (3–30 MHz, AM
+     * demod); FM covers broadcast (88–108 MHz), NOAA (162.4–162.55
+     * MHz) and 2 m / 70 cm ham (FM demod). ADS-B has no voice band.
+     */
+    fun isFrequencyInModeBands(modeName: String, freqHz: Long): Boolean = when (modeName) {
+        "AM" -> freqHz in 118_000_000L..137_000_000L ||
+            freqHz in 3_000_000L..30_000_000L
+        "FM" -> freqHz in 88_000_000L..108_000_000L ||
+            freqHz in 162_400_000L..162_550_000L ||
+            freqHz in 144_000_000L..148_000_000L ||
+            freqHz in 420_000_000L..450_000_000L
+        else -> false
+    }
+
     /** Short label for a category, shown in the "Now playing" line. */
     fun labelForCategory(category: Category): String = when (category) {
         Category.TOWER -> "Tower"

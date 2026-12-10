@@ -88,6 +88,8 @@ class MainActivity : Activity() {
         private const val REQ_LOCATION = 1001
         private const val PREFS_NAME = "sdr_prefs"
         private const val KEY_BOOKMARKS = "bookmarks"
+        /** v1.7: user-saved presets (UserPresets.encode format). */
+        private const val KEY_USER_PRESETS = "user_presets"
         private const val KEY_LAST_FREQ = "last_freq"
         private const val KEY_MODE = "mode"
         private const val KEY_AUDIO_ON = "audio_on"
@@ -262,6 +264,8 @@ class MainActivity : Activity() {
 
     // ---- bookmarks / recording ----
     private var bookmarks = mutableSetOf<Long>()
+    /** v1.7: the user's own saved presets (built-ins are not stored). */
+    private var userPresets: List<UserPresets.UserPreset> = emptyList()
     @Volatile private var recording = false
     private var recOut: FileOutputStream? = null
     private var recFile: File? = null
@@ -340,6 +344,7 @@ class MainActivity : Activity() {
         squelchDb = (-100 + prefs.getInt(KEY_SQUELCH, 20).coerceIn(0, 100)).toFloat()
         loadPpm()
         loadBookmarks()
+        loadUserPresets()
 
         controlThread = HandlerThread("SdrControl").apply { start() }
         controlHandler = Handler(controlThread.looper)
@@ -383,7 +388,7 @@ class MainActivity : Activity() {
             context = this,
             handler = mainHandler,
             isAudible = { audioOn && centerPeakDb >= squelchDb },
-            category = { DemoAtcClips.categoryForFrequencyHz(tunedFreqHz) },
+            category = { audioCategory() },
             clipResIds = mapOf(
                 "atc_tower_1" to R.raw.atc_tower_1,
                 "atc_tower_2" to R.raw.atc_tower_2,
@@ -714,17 +719,9 @@ class MainActivity : Activity() {
         // Presets.
         col.addView(sectionLabel("Presets"))
         val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val presets = listOf(
-            "Airband 121.5" to Pair(121_500_000L, RadioMode.AM),
-            "FM 98.1" to Pair(98_100_000L, RadioMode.FM),
-            "NOAA 162.55" to Pair(162_550_000L, RadioMode.FM),
-            "2m 146.52" to Pair(146_520_000L, RadioMode.FM),
-            "70cm 446.0" to Pair(446_000_000L, RadioMode.FM),
-            "ADS-B 1090" to Pair(SdrConfig.ADSB_FREQ_HZ, RadioMode.ADSB)
-        )
-        for ((label, target) in presets) {
+        for ((label, freq, m) in builtinPresets()) {
             val b = makeButton(label).apply {
-                setOnClickListener { applyPreset(target.first, target.second) }
+                setOnClickListener { applyPreset(freq, m) }
             }
             presetRow.addView(b, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
@@ -732,6 +729,12 @@ class MainActivity : Activity() {
         val presetHScroll = android.widget.HorizontalScrollView(this)
         presetHScroll.addView(presetRow)
         col.addView(presetHScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        // v1.7: presets menu — built-ins plus the user's own saved
+        // presets (add current / tap-to-tune / delete).
+        val presetsMenuBtn = makeButton("Presets… — my saved presets").apply {
+            setOnClickListener { showPresetsDialog() }
+        }
+        col.addView(presetsMenuBtn, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // Mode buttons.
         col.addView(sectionLabel("Mode"))
@@ -776,7 +779,7 @@ class MainActivity : Activity() {
         // Zoom buttons. +/− zoom around the tuned frequency; "Full span"
         // is always visible as the zoom reset (never hidden).
         val zoomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val zoomOutBtn = makeButton("− Zoom").apply { setOnClickListener { viewSpan.zoomOut() } }
+        val zoomOutBtn = makeButton("− Zoom").apply { setOnClickListener { viewSpan.zoomOut(tunedFreqHz) } }
         val zoomInBtn = makeButton("+ Zoom").apply { setOnClickListener { viewSpan.zoomIn(tunedFreqHz) } }
         val zoomResetBtn = makeButton("Full span").apply { setOnClickListener { viewSpan.resetZoom() } }
         zoomRow.addView(zoomOutBtn, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -1271,22 +1274,42 @@ class MainActivity : Activity() {
             // mode the screen switch retunes the one dongle.
             showScreen(Screen.RADAR)
             updateStatus()
-            // v1.6: every mode change re-evaluates the demo audio
-            // through the router (a mode change with no frequency
-            // change must still silence the demod path while the
-            // clips own the audio — the AM->FM overlap bug).
+            // v1.6/v1.7: every mode change re-evaluates the demo audio
+            // through the router (mode-aware category + re-asserted
+            // demod mute — the AM->FM overlap bug).
             try { applyDemoAudioDecision() } catch (_: Exception) { }
             return
         }
         val wasAdsb = (mode == RadioMode.ADSB)
+        val modeChanged = (m != mode)
         mode = m
         if (m == RadioMode.FM) rebuildFmDemod()
+        // v1.7 — the mode button is a band switch, like a preset. If
+        // the mode actually changed and the tuned frequency is
+        // outside the new mode's bands, retune to the mode's home
+        // frequency (AM 121.5 MHz / FM 98.1 MHz). Before this the
+        // mode button never retuned, so tapping FM while tuned to
+        // 121.5 MHz left the frequency — and therefore the
+        // frequency-based audio category — unchanged: the router saw
+        // NO_CHANGE and the ATC clips kept playing under the FM
+        // demodulator, while presets worked because a preset retunes.
+        // The retune runs the normal setTunedFrequency path, so the
+        // router re-decides and switches the audio exactly like a
+        // preset does. When the frequency is already inside the new
+        // mode's bands (e.g. FM mode dragged to 121.5, then AM), no
+        // retune is needed — the mode-aware category (see
+        // audioCategory) changes and the router retunes the clips.
+        if (modeChanged && !DemoAtcClips.isFrequencyInModeBands(m.name, tunedFreqHz)) {
+            userTune(DemoAtcClips.homeFrequencyHz(m.name), FollowRule.HARD_CENTRE)
+        }
         prefs.edit().putString(KEY_MODE, m.name).apply()
         updateModeButtons()
         if (wasAdsb) postControl { applyTopologyLocked() }
         else postControl { ensureAudioPlayerLocked() }
         updateStatus()
-        // v1.6: see above — mode changes re-decide the demo audio.
+        // v1.6/v1.7: see above — mode changes re-decide the demo audio
+        // (mode-aware category, home-frequency retune when out of
+        // band, demod mute re-asserted on every decision).
         try { applyDemoAudioDecision() } catch (_: Exception) { }
     }
 
@@ -1339,6 +1362,121 @@ class MainActivity : Activity() {
             userTune(freqHz, FollowRule.HARD_CENTRE)
             if (screen != Screen.RADIO) showScreen(Screen.RADIO)
         }
+    }
+
+    /**
+     * v1.7 — built-in presets, shared by the preset chips and the
+     * presets menu (one definition, so they can never disagree).
+     */
+    private fun builtinPresets(): List<Triple<String, Long, RadioMode>> = listOf(
+        Triple("Airband 121.5", 121_500_000L, RadioMode.AM),
+        Triple("FM 98.1", 98_100_000L, RadioMode.FM),
+        Triple("NOAA 162.55", 162_550_000L, RadioMode.FM),
+        Triple("2m 146.52", 146_520_000L, RadioMode.FM),
+        Triple("70cm 446.0", 446_000_000L, RadioMode.FM),
+        Triple("ADS-B 1090", SdrConfig.ADSB_FREQ_HZ, RadioMode.ADSB)
+    )
+
+    /**
+     * v1.7 — presets menu: built-ins plus the user's own saved
+     * presets, any band. Tapping any row tunes through [applyPreset]
+     * (frequency + mode together, so the v1.7 audio fix applies).
+     * "Add current" saves the tuned frequency + mode. Each user
+     * preset has a × to delete it; built-ins cannot be deleted.
+     * Small and simple: add, tap-to-tune, delete — no rename,
+     * reorder or import/export. The list rebuilds in place after
+     * an add/delete, without closing the dialog.
+     */
+    private fun showPresetsDialog() {
+        val listCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply { addView(listCol) }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Presets")
+            .setView(scroll)
+            .setNegativeButton("Close", null)
+            .create()
+        lateinit var refresh: () -> Unit
+        refresh = {
+            listCol.removeAllViews()
+            // "Add current" row.
+            val addBtn = makeButton(
+                "＋ Add current (${fmtMhz(tunedFreqHz)} ${UserPresets.modeLabel(mode.name)})"
+            ).apply {
+                setOnClickListener { showAddPresetDialog { refresh() } }
+            }
+            listCol.addView(addBtn, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            // Built-ins (tap to tune, no delete).
+            for ((label, freq, m) in builtinPresets()) {
+                val row = presetDialogRow(label, isUser = false, onTap = {
+                    dialog.dismiss()
+                    applyPreset(freq, m)
+                }, onDelete = null)
+                listCol.addView(row, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            // User presets (tap to tune, × to delete).
+            userPresets.forEachIndexed { index, p ->
+                val m = try { RadioMode.valueOf(p.modeName) } catch (_: Exception) { null }
+                    ?: return@forEachIndexed
+                val defaultName = UserPresets.defaultName(p.freqHz, p.modeName)
+                val label = if (p.name == defaultName) p.name
+                    else "${p.name} — ${fmtMhz(p.freqHz)} ${UserPresets.modeLabel(p.modeName)}"
+                val row = presetDialogRow(label, isUser = true, onTap = {
+                    dialog.dismiss()
+                    applyPreset(p.freqHz, m)
+                }, onDelete = {
+                    userPresets = UserPresets.delete(userPresets, index)
+                    saveUserPresets()
+                    refresh()
+                })
+                listCol.addView(row, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+        }
+        refresh()
+        dialog.show()
+    }
+
+    /** One row of the presets dialog: a tap-to-tune button, plus a ×
+     *  delete button for user presets (built-ins have none). */
+    private fun presetDialogRow(
+        label: String, isUser: Boolean, onTap: () -> Unit, onDelete: (() -> Unit)?
+    ): LinearLayout {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val tuneBtn = makeButton(label).apply { setOnClickListener { onTap() } }
+        row.addView(tuneBtn, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (isUser && onDelete != null) {
+            val delBtn = makeButton("×").apply { setOnClickListener { onDelete() } }
+            row.addView(delBtn, lp(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        return row
+    }
+
+    /** v1.7 — "Add current" name dialog: defaults to the frequency
+     *  and mode ("118.100 AM"), editable. Saves frequency + mode. */
+    private fun showAddPresetDialog(onSaved: () -> Unit) {
+        val input = EditText(this).apply {
+            setText(UserPresets.defaultName(tunedFreqHz, mode.name))
+            setSelection(text.length)
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Save preset")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val name = UserPresets.sanitizeName(input.text.toString())
+                if (name.isEmpty()) {
+                    toast("Name cannot be empty")
+                    return@setPositiveButton
+                }
+                userPresets = UserPresets.add(
+                    userPresets,
+                    UserPresets.UserPreset(name, tunedFreqHz, mode.name)
+                )
+                saveUserPresets()
+                toast("Saved preset $name")
+                onSaved()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun setAudioOn(on: Boolean) {
@@ -1601,7 +1739,7 @@ class MainActivity : Activity() {
                 clipsAvailable = null
                 ttsAvailable = null
                 currentDemoSource = DemoAudioRouter.Source.SILENT
-                lastAudioCategory = DemoAtcClips.categoryForFrequencyHz(tunedFreqHz)
+                lastAudioCategory = audioCategory()
                 updateNowPlaying(
                     "Now playing: ${DemoAtcClips.labelForCategory(lastAudioCategory!!)} — …"
                 )
@@ -1620,6 +1758,16 @@ class MainActivity : Activity() {
     }
 
     /**
+     * v1.7 — the demo-audio category for the CURRENT mode + frequency
+     * (mode first, then frequency). This is the single place the
+     * category is computed: the router, the clip player and the "Now
+     * playing" line all read it, so they can never disagree. See
+     * [DemoAtcClips.categoryForMode].
+     */
+    private fun audioCategory(): DemoAtcClips.Category =
+        DemoAtcClips.categoryForMode(mode.name, tunedFreqHz)
+
+    /**
      * v1.6 — THE demo-audio arbitrator. The only place that starts or
      * stops a demo audio source. Called from [setTunedFrequency],
      * [setMode], [setAudioOn], [syncDemoVoice] and both availability
@@ -1633,13 +1781,26 @@ class MainActivity : Activity() {
      * The demodulated audio (test tone / FM warble) is muted in demo
      * mode whenever clips or TTS own the audio; it is audible only
      * in the TONE fallback state. Live mode is never gated here.
+     *
+     * v1.7: the demod-mute / tone state is re-asserted from the
+     * decided source on EVERY call (not only on a source change), so
+     * a NO_CHANGE decision can never leave the demod unmuted under
+     * clips/TTS — the hole that let the mode button overlap survive
+     * v1.6 (setMode re-decided with unchanged inputs and returned
+     * NO_CHANGE without re-asserting the mute).
      */
     private fun applyDemoAudioDecision() {
         if (!::demoAtcVoice.isInitialized || !::demoAtcClips.isInitialized) return
-        val cat = DemoAtcClips.categoryForFrequencyHz(tunedFreqHz)
+        val cat = audioCategory()
         val catChanged = cat != lastAudioCategory
         lastAudioCategory = cat
         val next = DemoAudioRouter.decide(demoModeActive, audioOn, cat, clipsAvailable, ttsAvailable)
+        // v1.7: re-assert the demod-mute / tone state from the decided
+        // source on every call, even when the transition is NO_CHANGE.
+        // The steady-state rule: the demod audio is audible ONLY in
+        // the TONE fallback; clips/TTS/SILENT always mute it.
+        try { demoVoiceSource.toneEnabled = (next == DemoAudioRouter.Source.TONE) } catch (_: Exception) { }
+        demoDemodMuted = (next != DemoAudioRouter.Source.TONE)
         when (DemoAudioRouter.transition(currentDemoSource, next, catChanged)) {
             DemoAudioRouter.Transition.NO_CHANGE -> return
             DemoAudioRouter.Transition.RETUNE_CLIPS -> {
@@ -2552,6 +2713,18 @@ class MainActivity : Activity() {
         bookmarks = prefs.getStringSet(KEY_BOOKMARKS, emptySet())
             ?.mapNotNull { it.toLongOrNull() }
             ?.toMutableSet() ?: mutableSetOf()
+    }
+
+    // =====================================================================
+    // User presets (v1.7, SharedPreferences)
+    // =====================================================================
+
+    private fun loadUserPresets() {
+        userPresets = UserPresets.decode(prefs.getString(KEY_USER_PRESETS, null))
+    }
+
+    private fun saveUserPresets() {
+        prefs.edit().putString(KEY_USER_PRESETS, UserPresets.encode(userPresets)).apply()
     }
 
     private fun saveBookmarks() {
