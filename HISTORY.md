@@ -399,3 +399,90 @@ is the only real test; name untested-on-real-phone steps as untested.
   preamble thresholds on a live 1090 MHz signal, demo-mode rendering on the
   Fold 5. Theron's phone + dongle is the only real test: demo mode first,
   then live.
+
+- v1.6 (code 7): DEMO-AUDIO SINGLE-SOURCE FIX (AM->FM overlap bug).
+  BUG REPORT (Theron, Dec 10, 2026 ~06:34 CST, testing v1.5 on his
+  phone): switching frequencies from AM (airband) to FM left the flight
+  traffic radio AND the FM audio playing at the same time.
+  ROOT CAUSES (traced end to end, MainActivity.setTunedFrequency ->
+  DemoAtcClipPlayer, DemoAtcVoice, demod AudioTrack):
+  (1) CERTAIN: demo mode has THREE independent audio outputs — MediaPlayer
+  clips, TTS voice, demodulated AudioTrack audio — with no arbitrator.
+  The v1.4/v1.5 "clips first" design only ever gated toneEnabled (the
+  1 kHz AM tone); it never gated the demodulated audio itself. In FM
+  mode the demo IQ always demodulates to loud warbly noise (the strong
+  off-centre demo FM carrier beating against the AM carrier through the
+  quadrature discriminator), so FM mode sounded a second source
+  underneath the FM music clip.
+  (2) CERTAIN: setMode() changes mode without changing frequency, so the
+  frequency-based audio category never changed and retune() was never
+  called — tapping the FM mode button while tuned to an airband
+  frequency left the ATC clips playing while the FM demod audio started.
+  That matches Theron's report exactly.
+  (3) Structural: DemoAtcVoice.stop() re-enabled the test tone as a side
+  effect (any TTS stop could switch the tone on under the clips);
+  DemoAtcClipPlayer.playNextClip overwrote `player` without releasing
+  a previous player; retune()/stop() were synchronized but tick/
+  playNextClip were not; the 15 s guard could leave multiple ticks
+  pending; after markUnavailable() the player was dead, so a later band
+  change could never restart the clips while the TTS/tone fallback kept
+  sounding. Audio-off also did not stop a playing clip.
+  FIX — single-audio-source invariant, one stop then one start:
+  (1) New pure DemoAudioRouter.kt (no Android imports, JVM-tested):
+  decide(demoActive, audioOn, category, clipsAvailable, ttsAvailable)
+  returns exactly one source — CLIPS (proven or still proving),
+  TTS (airband sets only, clips failed, TTS up), TONE (clips failed,
+  TTS not a sensible fallback), SILENT (demo/audio off, ADS-B data
+  only). transition(from, to, categoryChanged): a category change
+  inside CLIPS is a RETUNE_CLIPS; any real source change is
+  STOP_ALL_THEN_START.
+  (2) MainActivity.applyDemoAudioDecision() is now the ONLY place that
+  starts/stops a demo source, called from setTunedFrequency, setMode
+  (both exits), setAudioOn, syncDemoVoice, and both availability
+  callbacks. A source change stops ALL sources first (clips, TTS,
+  tone off, demod muted), then starts exactly one. A within-clips
+  category change retunes only (keeps the v1.5 ~400 ms gap — the old
+  player is released synchronously first, so the gap cannot overlap).
+  (3) Demo-mode demod mute: a @Volatile demoDemodMuted flag, read in
+  processVoiceBlock alongside the existing muted check — the demod
+  AudioTrack is silent whenever clips/TTS own the audio, audible only
+  in the TONE fallback state. Live mode is never gated.
+  (4) DemoAtcClipPlayer hardening: single postTick() helper (removes
+  any pending tick before posting, so at most one tick is ever queued);
+  playNextClip/releasePlayer @Synchronized on the same monitor as the
+  tick/retune/stop; release-before-create in playNextClip (never
+  overwrite a live player); public isStarted for the router.
+  (5) DemoAtcVoice.stop() no longer fires onAvailabilityChanged(false)
+  and no longer touches the tone — the router owns the tone now.
+  Genuine TTS failure still reports via markUnavailable().
+  JVM suite: 217 + 33 new v1.6 router/transition checks (AM->FM and
+  FM->AM stay in CLIPS; clips-available wins in every band; clips
+  failed -> TTS on ATC sets, TONE elsewhere; rapid retunes stateless;
+  every (from, to) transition is atomic stop-all-then-start).
+  Built Dec 10, 2026 ~06:54 CST: SIGNATURE OK, same cert SHA-256
+  5ed343f441e1bb2bf43b6d1fce66ace75f7580a9af73240e0a669a46c55eb4d8
+  (keystore never regenerated), package com.therondunn007.sdr, versionCode 7,
+  versionName 1.6, sdkVersion 26, targetSdk 34, APK 6,375,262 bytes, SHA-256 fe80609737288c173a01d358537a9aff3d365e651eb059a3eac143c436f4d230.
+  JVM suite re-run after the changes: 250/250 PASS (was 217; +33 v1.6
+  checks). Downloadable copies updated:
+  `~/workspace/your_files/sdr-radio/sdr-radio.apk` and
+  `~/workspace/goals/sdr-receive-app/files/sdr-radio/sdr-radio.apk`
+  (hashes match the build).
+- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.6
+  on github.com/therondunn007/sdr-radio with the v1.6 APK, then run
+  `make_qr.py 1.6` and decode-verify the QR + share card against the
+  release URL. `gh` CLI exists but is NOT authenticated — do not attempt
+  a CLI release without auth.
+- UNTESTED ON REAL HARDWARE (no dongle/phone/emulator here): the AM->FM
+  overlap fix itself (Theron's phone is the test: AM airband -> FM 98.1
+  must leave exactly one source sounding, and the FM warble must be
+  silent under the FM music clip); driver register sequences, GPIO/band
+  routing, PLL lock, PPM sign, DF20/DF21 reception, preamble thresholds
+  on a live 1090 MHz signal, demo-mode rendering on the Fold 5. The clip
+  player hardening is verified by code reading + router tests, not by a
+  live MediaPlayer run. Theron's phone + dongle is the only real test:
+  demo mode first, then live.
+- FOLLOW-UP (not the reported bug, found while tracing): FmDemodulator
+  has no DC blocker — a constant frequency offset becomes a DC offset
+  in the demodulated output. Minor; revisit only if live FM audio
+  sounds off.
