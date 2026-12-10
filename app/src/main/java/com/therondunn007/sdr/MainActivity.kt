@@ -19,6 +19,7 @@ import android.hardware.usb.UsbManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -205,6 +206,8 @@ class MainActivity : Activity() {
     private lateinit var demoVoiceSource: DemoIqSource
     /** v1.2: simulated ATC voice (TextToSpeech) for demo mode only. */
     private lateinit var demoAtcVoice: DemoAtcVoice
+    /** v1.4: real ATC chatter clips (Freesound) for demo mode only. */
+    private lateinit var demoAtcClips: DemoAtcClipPlayer
     private lateinit var adsbDecoder: AdsbDecoder
     private lateinit var tracker: AircraftTracker
     private lateinit var amDemod: AmDemodulator
@@ -336,6 +339,37 @@ class MainActivity : Activity() {
                 try { demoVoiceSource.toneEnabled = !available } catch (_: Exception) { }
             }
         )
+        // v1.4: real ATC chatter clips for demo mode, matched to the
+        // tuned frequency's label (Tower/Approach/Center/General).
+        // Clips play first; the TTS voice is the fallback and starts
+        // only if the clips report unavailable. While clips are
+        // playing the TTS voice and the test tone are both suppressed.
+        demoAtcClips = DemoAtcClipPlayer(
+            context = this,
+            handler = mainHandler,
+            isAudible = { audioOn && centerPeakDb >= squelchDb },
+            category = { DemoAtcClips.categoryForFrequencyHz(tunedFreqHz) },
+            clipResIds = mapOf(
+                "atc_tower_1" to R.raw.atc_tower_1,
+                "atc_tower_2" to R.raw.atc_tower_2,
+                "atc_tower_3" to R.raw.atc_tower_3,
+                "atc_tower_4" to R.raw.atc_tower_4,
+                "atc_airband" to R.raw.atc_airband,
+                "atc_approach_1" to R.raw.atc_approach_1,
+                "atc_approach_2" to R.raw.atc_approach_2,
+                "atc_general_1" to R.raw.atc_general_1
+            ),
+            onAvailabilityChanged = { clipsOk ->
+                try {
+                    if (clipsOk) {
+                        demoAtcVoice.stop()
+                        demoVoiceSource.toneEnabled = false
+                    } else if (demoModeActive) {
+                        demoAtcVoice.start()
+                    }
+                } catch (_: Exception) { }
+            }
+        )
         amDemod = AmDemodulator(radioSpanHz, 12000)
         rebuildFmDemod()
 
@@ -391,7 +425,9 @@ class MainActivity : Activity() {
         removeGpsUpdates()
         // v1.2: silence the demo ATC voice while paused (it restarts
         // from applyTopologyLocked on resume, if still in demo mode).
+        // v1.4: the chatter clips stop here too.
         try { if (::demoAtcVoice.isInitialized) demoAtcVoice.stop() } catch (_: Exception) { }
+        try { if (::demoAtcClips.isInitialized) demoAtcClips.stop() } catch (_: Exception) { }
         postControl {
             stopVoicePumpLocked()
             stopAdsbPumpLocked()
@@ -464,6 +500,8 @@ class MainActivity : Activity() {
         }
         // v1.2: shut the demo ATC voice down cleanly.
         try { if (::demoAtcVoice.isInitialized) demoAtcVoice.stop() } catch (_: Exception) { }
+        // v1.4: shut the chatter clips down cleanly.
+        try { if (::demoAtcClips.isInitialized) demoAtcClips.stop() } catch (_: Exception) { }
         super.onDestroy()
     }
 
@@ -815,6 +853,30 @@ class MainActivity : Activity() {
         bottomRow.addView(recordButton, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bottomRow.addView(demoButton, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         col.addView(bottomRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // v1.4: LiveATC link — opens the LiveATC site in the browser
+        // for the tuned facility's feed (or the feed index when the
+        // tuned frequency is not a bundled facility frequency). This
+        // is a LINK ONLY: LiveATC's terms forbid playing their streams
+        // inside a third-party app, so no stream URL is ever embedded
+        // or played here.
+        val liveAtcButton = makeButton("Listen on LiveATC").apply {
+            setOnClickListener { openLiveAtc() }
+        }
+        col.addView(liveAtcButton, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        col.addView(TextView(this).apply {
+            text = "Audio via LiveATC.net — opens liveatc.net in your browser"
+            textSize = 12f
+            setTextColor(Color.parseColor("#9FB4D8"))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        // v1.4: demo-chatter credits (CC-BY authors must be credited).
+        col.addView(TextView(this).apply {
+            text = "Demo chatter: real ATC recordings from Freesound — tower clips: James UK (CC0); airband: deleted_user_2906614 (CC0); Boston Approach: digifishmusic (CC-BY); Brisbane Approach: -CASK- (CC-BY); Vancouver: 833-45 (CC-BY). freesound.org"
+            textSize = 12f
+            setTextColor(Color.parseColor("#9FB4D8"))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
     }
 
     /** One PPM stepper row. Returns the row; wires the value TextView field. */
@@ -1400,12 +1462,41 @@ class MainActivity : Activity() {
         mainHandler.post { syncDemoVoice() }
     }
 
-    /** v1.2: start the demo ATC voice in demo mode, stop it in live mode. */
+    /**
+     * v1.2/v1.4: demo chatter runs only while demo mode is active.
+     * Clips start first; the TTS voice starts only if the clips
+     * report unavailable (via their onAvailabilityChanged callback),
+     * so the two never speak over each other. The tone is silenced
+     * up front — if the clips fail, the TTS callback restores the
+     * tone-or-voice fallback chain.
+     */
     private fun syncDemoVoice() {
         try {
-            if (!::demoAtcVoice.isInitialized) return
-            if (demoModeActive) demoAtcVoice.start() else demoAtcVoice.stop()
+            if (!::demoAtcVoice.isInitialized || !::demoAtcClips.isInitialized) return
+            if (demoModeActive) {
+                try { demoVoiceSource.toneEnabled = false } catch (_: Exception) { }
+                demoAtcClips.start()
+            } else {
+                demoAtcClips.stop()
+                demoAtcVoice.stop()
+            }
         } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * v1.4: open the LiveATC page for the tuned facility in the
+     * browser. The URL is a plain web link to liveatc.net (that
+     * airport's feed page when the tuned frequency is a bundled
+     * facility frequency, else the feed index) — never a stream URL,
+     * and nothing of LiveATC's plays inside this app.
+     */
+    private fun openLiveAtc() {
+        val url = DemoAtcClips.liveAtcUrlForFrequencyHz(tunedFreqHz)
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
+            toast("Could not open LiveATC")
         }
     }
 

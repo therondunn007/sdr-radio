@@ -1,0 +1,239 @@
+package com.therondunn007.sdr
+
+import android.content.Context
+import android.media.MediaPlayer
+import android.os.Handler
+import java.util.Random
+
+/**
+ * Real ATC chatter clips for demo mode only (v1.4). Plays the bundled
+ * Freesound recordings ([DemoAtcClips]) through [MediaPlayer], one
+ * clip at a time with a short pause between transmissions, like real
+ * ATC. The clip set follows the tuned frequency's label: the category
+ * is re-read before every clip, so retuning switches the chatter.
+ * Live mode is untouched — this class is never started outside demo
+ * mode.
+ *
+ * Rules (mirroring [DemoAtcVoice]):
+ *  - A clip plays only when [isAudible] is true (the app's audio
+ *    toggle is on and the signal is above squelch). While squelched
+ *    the player waits and retries — squelch is NOT a failure.
+ *  - Clips inside a category are round-robined, never repeating the
+ *    same clip twice in a row while the category has more than one.
+ *  - A clip that fails to load or play is skipped for the rest of
+ *    the session; if every clip in the current category fails, the
+ *    player reports unavailable via [onAvailabilityChanged] and the
+ *    caller falls back to the TTS voice. Availability is reported
+ *    once per transition, never spammed.
+ *  - [stop] halts the scheduler and releases the player; safe to call
+ *    repeatedly and from pause/destroy. Every MediaPlayer call is
+ *    guarded so a bad clip can never crash the app.
+ *  - No network is used: bundled res/raw MP3s only.
+ */
+class DemoAtcClipPlayer(
+    context: Context,
+    private val handler: Handler,
+    private val isAudible: () -> Boolean,
+    private val category: () -> DemoAtcClips.Category,
+    private val clipResIds: Map<String, Int>,
+    private val onAvailabilityChanged: (Boolean) -> Unit
+) {
+    private val appContext = context.applicationContext
+    private val rng = Random()
+
+    @Volatile
+    private var started = false
+
+    @Volatile
+    private var available = false
+
+    @Volatile
+    private var availableReported = false
+
+    /** True once a clip has actually started playing. */
+    @Volatile
+    var isPlaying = false
+        private set
+
+    private var player: MediaPlayer? = null
+
+    /** Last clip index used per category, for round-robin. */
+    private val lastIndex = HashMap<DemoAtcClips.Category, Int>()
+
+    /** Clip file names that failed this session — skipped, not retried. */
+    private val failedClips = HashSet<String>()
+
+    /**
+     * One scheduling step. If a clip is playing, re-check in 1 s.
+     * If squelched/muted, wait 2 s and re-check (not a failure).
+     * Otherwise start the next clip for the current category.
+     */
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!started) return
+            try {
+                if (isPlaying) {
+                    handler.postDelayed(this, 1000)
+                    return
+                }
+                val audible = try { isAudible() } catch (_: Exception) { false }
+                if (!audible) {
+                    handler.postDelayed(this, 2000)
+                    return
+                }
+                val cat = try { category() } catch (_: Exception) { DemoAtcClips.Category.GENERAL }
+                if (!playNextClip(cat)) {
+                    // Every clip in this category failed: fall back.
+                    markUnavailable()
+                    return
+                }
+            } catch (_: Exception) {
+            }
+            if (started) {
+                // Next step is driven by the completion listener; this
+                // re-post only guards against a lost callback.
+                handler.postDelayed(this, 15_000)
+            }
+        }
+    }
+
+    /** Start the player. Safe to call repeatedly; a second start is a no-op. */
+    @Synchronized
+    fun start() {
+        if (started) return
+        started = true
+        handler.removeCallbacks(tick)
+        handler.postDelayed(tick, 1000)
+    }
+
+    /**
+     * Try the next clip in [cat] (round-robin, skipping clips that
+     * already failed). Returns false only when no playable clip
+     * remains in the category.
+     */
+    private fun playNextClip(cat: DemoAtcClips.Category): Boolean {
+        val names = DemoAtcClips.clipFileNames(cat)
+            .filter { it !in failedClips }
+        if (names.isEmpty()) return false
+        val last = lastIndex[cat] ?: -1
+        // Round-robin: advance one step from the last index, wrapping.
+        // With a single clip this replays it (nothing else to play).
+        val idx = if (names.size == 1) 0 else (last + 1) % names.size
+        lastIndex[cat] = idx
+        val name = names[idx]
+        val resId = clipResIds[name] ?: run {
+            failedClips.add(name)
+            return playNextClip(cat)
+        }
+        val mp = try {
+            MediaPlayer.create(appContext, resId)
+        } catch (_: Exception) {
+            null
+        }
+        if (mp == null) {
+            failedClips.add(name)
+            return playNextClip(cat)
+        }
+        player = mp
+        try {
+            mp.setOnCompletionListener {
+                try {
+                    isPlaying = false
+                    releasePlayer()
+                } catch (_: Exception) {
+                }
+                if (started) {
+                    // Real ATC pauses between transmissions: 2–6 s.
+                    handler.removeCallbacks(tick)
+                    handler.postDelayed(tick, 2000L + rng.nextInt(4000))
+                }
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                try {
+                    isPlaying = false
+                    releasePlayer()
+                } catch (_: Exception) {
+                }
+                failedClips.add(name)
+                if (started) {
+                    handler.removeCallbacks(tick)
+                    handler.postDelayed(tick, 500)
+                }
+                true // error handled; do not also fire completion.
+            }
+            mp.start()
+            isPlaying = true
+            if (!available) {
+                available = true
+                reportAvailable(true)
+            }
+            return true
+        } catch (_: Exception) {
+            try {
+                isPlaying = false
+                releasePlayer()
+            } catch (_: Exception) {
+            }
+            failedClips.add(name)
+            return playNextClip(cat)
+        }
+    }
+
+    private fun reportAvailable(ok: Boolean) {
+        if (availableReported == ok) return
+        availableReported = ok
+        try {
+            onAvailabilityChanged(ok)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** All clips failed: report unavailable once and stop scheduling. */
+    private fun markUnavailable() {
+        available = false
+        isPlaying = false
+        releasePlayer()
+        reportAvailable(false)
+        // Do not keep retrying a dead set every 15 s: the caller falls
+        // back to TTS. A later start() (e.g. re-entering demo) retries.
+        started = false
+        handler.removeCallbacks(tick)
+    }
+
+    private fun releasePlayer() {
+        val mp = player
+        player = null
+        if (mp == null) return
+        try {
+            mp.setOnCompletionListener(null)
+        } catch (_: Exception) {
+        }
+        try {
+            mp.setOnErrorListener(null)
+        } catch (_: Exception) {
+        }
+        try {
+            mp.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            mp.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Stop playing, stop the scheduler, release the player. Idempotent. */
+    @Synchronized
+    fun stop() {
+        started = false
+        handler.removeCallbacks(tick)
+        isPlaying = false
+        releasePlayer()
+        // Availability resets so a later start() can report again; the
+        // caller re-decides the TTS/tone fallback on the next start.
+        if (available) {
+            available = false
+            availableReported = false
+        }
+    }
+}

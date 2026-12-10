@@ -183,6 +183,49 @@ object AtcLookup {
         return null
     }
 
+    /**
+     * v1.4: the facility kind ("Tower"/"Approach"/"Departure"/"Center")
+     * for a tuned frequency, from the bundled airport + ARTCC tables.
+     * Exact match on the published frequencies only. Returns null when
+     * the frequency is not a bundled facility frequency, or when it is
+     * one kind at some airports and a different kind at others (e.g.
+     * 120.700 MHz is Daytona Tower and Charleston Approach) — the app
+     * never guesses a facility it cannot pin down. A frequency shared
+     * by several airports of the SAME kind (e.g. 118.300 MHz, Tower at
+     * four airports) still returns that kind.
+     */
+    fun kindForFrequencyHz(freqHz: Long): String? {
+        val kinds = HashSet<String>()
+        for (ap in AIRPORTS) {
+            if (ap.towerHz == freqHz) kinds.add("Tower")
+            if (ap.approachHz == freqHz) kinds.add("Approach")
+            if (ap.departureHz == freqHz) kinds.add("Departure")
+        }
+        for (box in CENTERS) {
+            if (box.hiHz == freqHz || box.uhHz == freqHz) kinds.add("Center")
+        }
+        return if (kinds.size == 1) kinds.single() else null
+    }
+
+    /**
+     * v1.4: the airport code (e.g. "ECP") whose tower/approach/
+     * departure frequency matches [freqHz], for the LiveATC link
+     * button. Returns null when no airport matches, when several do
+     * (a frequency shared across airports), or when the match is an
+     * ARTCC sector rather than an airport.
+     */
+    fun airportCodeForFrequencyHz(freqHz: Long): String? {
+        val codes = HashSet<String>()
+        for (ap in AIRPORTS) {
+            if (ap.towerHz == freqHz || ap.approachHz == freqHz ||
+                ap.departureHz == freqHz
+            ) {
+                codes.add(ap.code)
+            }
+        }
+        return if (codes.size == 1) codes.single() else null
+    }
+
     private fun haversineNm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
         val earthRadiusNm = 3440.065
         val dLat = Math.toRadians(lat2 - lat1)
