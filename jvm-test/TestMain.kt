@@ -458,6 +458,97 @@ fun main() {
     }
     check("buildTransmission never blank over 20 seeds", !txBlank)
 
+    // ---------- 11. Shared view span: tap-to-focus, follow rule, pinch (v1.3) ----------
+    fun freshSpan(): ViewSpan {
+        val s = ViewSpan()
+        s.setView(121_500_000L, 1_024_000)
+        return s
+    }
+    val sp1 = freshSpan()
+    check("setView at 1x: span = sample rate", sp1.viewSpanHz() == 1_024_000L, sp1.viewSpanHz().toString())
+    check("setView at 1x: centre = tuned freq", sp1.zoomCenterHz == 121_500_000L, sp1.zoomCenterHz.toString())
+    check("setView at 1x: low edge", sp1.viewLowHz() == 120_988_000L, sp1.viewLowHz().toString())
+    // focusOn halves the span and centres on the tap.
+    sp1.focusOn(121_600_000L)
+    check("focusOn halves span (2x)", sp1.zoomFactor == 2f && sp1.viewSpanHz() == 512_000L, "${sp1.zoomFactor} ${sp1.viewSpanHz()}")
+    check("focusOn centres on tap", sp1.zoomCenterHz == 121_600_000L, sp1.zoomCenterHz.toString())
+    // setView moves the base only — it must NOT move the zoom centre.
+    sp1.setView(121_700_000L, 1_024_000)
+    check("setView keeps zoom centre while zoomed", sp1.zoomCenterHz == 121_600_000L && sp1.zoomFactor == 2f, "${sp1.zoomCenterHz} ${sp1.zoomFactor}")
+    check("setView moves base centre", sp1.baseCenterHz == 121_700_000L, sp1.baseCenterHz.toString())
+    // Zoom cap at 16x.
+    val sp2 = freshSpan()
+    repeat(6) { sp2.focusOn(121_500_000L) }
+    check("focusOn caps at 16x", sp2.zoomFactor == 16f && sp2.viewSpanHz() == 64_000L, "${sp2.zoomFactor} ${sp2.viewSpanHz()}")
+    // resetZoom returns to full span.
+    sp2.resetZoom()
+    check("resetZoom returns to 1x full span", sp2.zoomFactor == 1f && sp2.viewSpanHz() == 1_024_000L && sp2.zoomCenterHz == 121_500_000L, "${sp2.zoomFactor} ${sp2.viewSpanHz()} ${sp2.zoomCenterHz}")
+    // zoomIn / zoomOut steps.
+    val sp3 = freshSpan()
+    sp3.zoomIn(121_500_000L)
+    check("zoomIn steps to 2x", sp3.zoomFactor == 2f, sp3.zoomFactor.toString())
+    sp3.zoomOut()
+    check("zoomOut steps back to 1x", sp3.zoomFactor == 1f, sp3.zoomFactor.toString())
+    sp3.zoomOut()
+    check("zoomOut at 1x stays at 1x", sp3.zoomFactor == 1f, sp3.zoomFactor.toString())
+    // freqToX / xToFreq deliberately do NOT clamp: the views hide the
+    // tuned marker with `if (tx in 0f..w)` and show the chevron instead,
+    // so an off-screen frequency must map outside [0, width]; and a drag
+    // that leaves the view keeps tuning past the edge (the activity clamps
+    // the tuned frequency to the legal band).
+    val sp4 = freshSpan()
+    val fx = sp4.xToFreq(250f, 1000)
+    checkNear("xToFreq/freqToX round-trip", sp4.freqToX(fx, 1000).toDouble(), 250.0, 0.5)
+    check("freqToX extrapolates below (negative x)", sp4.freqToX(sp4.viewLowHz() - 100_000L, 1000) < 0f, sp4.freqToX(sp4.viewLowHz() - 100_000L, 1000).toString())
+    check("freqToX extrapolates above (x > width)", sp4.freqToX(sp4.viewLowHz() + sp4.viewSpanHz() + 100_000L, 1000) > 1000f, sp4.freqToX(sp4.viewLowHz() + sp4.viewSpanHz() + 100_000L, 1000).toString())
+    check("xToFreq left of view maps below the span", sp4.xToFreq(-50f, 1000) == 120_936_800L, sp4.xToFreq(-50f, 1000).toString())
+    check("xToFreq right of view maps above the span", sp4.xToFreq(1050f, 1000) == 122_063_200L, sp4.xToFreq(1050f, 1000).toString())
+    // setView recentres at 1x.
+    val sp5 = freshSpan()
+    sp5.focusOn(121_600_000L)
+    sp5.resetZoom()
+    sp5.setView(121_700_000L, 1_024_000)
+    check("setView at 1x recentres on the tuned freq", sp5.zoomCenterHz == 121_700_000L, sp5.zoomCenterHz.toString())
+    // Pinch pins the focal frequency under the finger.
+    val sp6 = freshSpan()
+    val focal = sp6.xToFreq(600f, 1000)
+    sp6.pinchTo(2f, focal, 600f, 1000)
+    check("pinch zooms to 2x", sp6.zoomFactor == 2f, sp6.zoomFactor.toString())
+    check("pinch keeps focal freq under the finger", sp6.xToFreq(600f, 1000) == focal, "${sp6.xToFreq(600f, 1000)} vs $focal")
+    // NUDGE: the view only moves when the tuned line nears the edge.
+    val sp7 = freshSpan()
+    sp7.zoomIn(121_500_000L)
+    sp7.zoomIn(121_500_000L) // 4x: span 256 kHz, low 121,372,000, high 121,628,000
+    sp7.followTuned(121_500_000L, FollowRule.NUDGE)
+    check("NUDGE leaves centre alone when well inside", sp7.zoomCenterHz == 121_500_000L, sp7.zoomCenterHz.toString())
+    sp7.followTuned(121_600_000L, FollowRule.NUDGE) // 28 kHz from the high edge (< 12% = 30,720)
+    check("NUDGE shifts view to put tuned line 12% inside the edge", sp7.zoomCenterHz == 121_502_720L, sp7.zoomCenterHz.toString())
+    // RECENTRE_IF_EDGE: off-screen recentres, inside does not.
+    val sp8 = freshSpan()
+    sp8.zoomIn(121_500_000L)
+    sp8.zoomIn(121_500_000L) // 4x
+    sp8.followTuned(121_550_000L, FollowRule.RECENTRE_IF_EDGE) // inside, > 18% from edges
+    check("RECENTRE_IF_EDGE leaves centre alone when inside", sp8.zoomCenterHz == 121_500_000L, sp8.zoomCenterHz.toString())
+    sp8.setView(122_000_000L, 1_024_000) // real flow: the base follows the tune first
+    sp8.followTuned(122_000_000L, FollowRule.RECENTRE_IF_EDGE) // off-screen at 4x
+    check("RECENTRE_IF_EDGE recentres when off-screen", sp8.zoomCenterHz == 122_000_000L, sp8.zoomCenterHz.toString())
+    // HARD_CENTRE always centres.
+    val sp9 = freshSpan()
+    sp9.focusOn(121_600_000L)
+    sp9.followTuned(121_300_000L, FollowRule.HARD_CENTRE)
+    check("HARD_CENTRE centres on the tuned freq", sp9.zoomCenterHz == 121_300_000L, sp9.zoomCenterHz.toString())
+    // offScreenDirection (chevron).
+    val sp10 = freshSpan()
+    check("offScreenDirection below = -1", sp10.offScreenDirection(120_000_000L) == -1, sp10.offScreenDirection(120_000_000L).toString())
+    check("offScreenDirection inside = 0", sp10.offScreenDirection(121_500_000L) == 0, sp10.offScreenDirection(121_500_000L).toString())
+    check("offScreenDirection above = +1", sp10.offScreenDirection(122_500_000L) == 1, sp10.offScreenDirection(122_500_000L).toString())
+    // onChanged fires.
+    val sp11 = freshSpan()
+    var changed = 0
+    sp11.onChanged = { changed++ }
+    sp11.focusOn(121_600_000L)
+    check("onChanged fires on focus", changed == 1, changed.toString())
+
     println()
     if (failures == 0) {
         println("ALL TESTS PASSED")
