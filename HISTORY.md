@@ -299,9 +299,99 @@ is the only real test; name untested-on-real-phone steps as untested.
   `~/workspace/your_files/sdr-radio/sdr-radio.apk` and
   `~/workspace/goals/sdr-receive-app/files/sdr-radio/sdr-radio.apk`
   (hashes match the build).
-- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.4
-  on github.com/therondunn007/sdr-radio with the v1.4 APK, then run
-  `make_qr.py 1.4` and decode-verify the QR + share card against the
+- v1.5 (code 6): DEMO AUDIO FOR EVERY BAND + RETUNE SWITCH FIX +
+  TAP-A-SPIKE SNAP + FINE-TUNE ROW. Theron's Dec 10, 2026 ~05:46 CST
+  request: more audio on the other selections (NOAA, 98.1 FM, all of
+  them), plus two bug reports folded in from his v1.4 phone test.
+  (1) Demo audio for every band (7 new Freesound clips, 3,493,683 bytes
+  total, verified valid MP3s with real audio — volumedetect mean
+  -14.8 to -27.7 dB): NOAA — noaa_wx_1 ("noaa_oceanweather" by
+  relwin, 50 s, CC0) + noaa_wx_2 ("RWT-2015-08-12" by MasterJake2000,
+  trimmed to first 75 s, CC0); Ham — ham_1 (KB3JUV Egg Harbor repeater
+  QSO, 21 s, CC-BY 4.0) + ham_2 (KB3JUV Wilmington repeater QSO, 46 s,
+  CC-BY 4.0); Shortwave — sw_1 ("OK2BVG QSO" by ok1has, trimmed to
+  first 75 s, CC0); FM — fm_1 ("Tropical Cruise" by code_box, 35 s,
+  CC0) + fm_2 ("Funk Rock, 135 BPM" by carloseton, trimmed to first
+  75 s, CC0). Licenses verified from the Freesound pages. FM clips are
+  CC0 demo music, labelled in-app as demo audio, NOT a real station's
+  broadcast — commercial radio music cannot be bundled (copyright).
+  NOT used: KGJones "ShortWAve.MP3" (CC-BY-NC — non-commercial is not
+  an acceptable license here); audiomirage's NOAA clips (author
+  forbids redistribution as stock material); no LiveATC streams
+  anywhere. Mapping is band-first in DemoAtcClips.categoryForFrequencyHz
+  (NOAA 162.4–162.55 / FM 88–108 / ham 144–148 + 420–450 / shortwave
+  3–30 MHz ranges; airband keeps the exact-match facility kind;
+  ADS-B 1090 / UAT 978 = NONE, deliberately silent, data only;
+  anything else falls back to General rather than guessing). Same
+  gating (audio-on + above squelch), same round-robin, same fallback
+  chain — except the fallback is now band-aware: airband sets fall
+  back to the TTS voice, other bands to the test tone (ATC
+  phraseology would be wrong on NOAA/FM/ham).
+  (2) Retune switch fix (Theron: "did NOT notice the chatter switching
+  when he retuned"). Root causes found: (a) the category was only
+  re-read at clip boundaries and the clips are 63–75 s long, so a
+  retune mid-clip changed nothing audible until the current clip
+  ended; (b) the exact-frequency match on bundled airport/ARTCC
+  frequencies meant most tuned frequencies fell back to the same
+  General set, so even at a boundary nothing audibly changed.
+  Fixes: DemoAtcClipPlayer.retune() stops the current clip at once
+  and starts a clip from the new category after a ~400 ms gap;
+  MainActivity calls it from setTunedFrequency only when the audio
+  category actually changes (dragging inside one band does not restart
+  the audio); matching is now band-first (label/band ranges) with the
+  exact facility match kept only inside the airband; a "Now playing"
+  line under the frequency readout shows band + clip name
+  ("Now playing: NOAA weather — NOAA weather report") so the switch
+  is visible as well as audible, and it also shows the TTS/tone
+  fallback states. The TTS voice was NOT the thing playing in his
+  test — the clips were playing, but the same General set both before
+  and after the retune, inside one long clip.
+  (3) Tap-a-spike (Theron reinstated it, then: tap a spike should tune
+  to that spike, or long-press, "whatever you think is right"). What
+  was already working: a tap DID tune on touch-down (v1.3) and a
+  long-press DID quick-tune & zoom. Why he would not notice it: (a)
+  the tap tuned to the raw tapped pixel frequency, not the peak, so a
+  finger a few pixels off a narrow spike landed off-peak; (b) in DEMO
+  mode the simulated signals were fixed OFFSETS from the tuned centre,
+  so tapping a spike moved the whole scene with the tune and the spike
+  vanished from under the marker — it looked like nothing happened.
+  Fixes: SignalIdentifier.snapToPeak (pure, tested) — a tap within
+  ~14 px of an identified peak snaps to the peak's exact frequency in
+  both views (long-press uses the same snap); tapping empty space
+  keeps the exact tapped frequency. DemoIqSource now anchors its
+  three simulated stations to a 250 kHz grid
+  (DemoIqSource.anchorHzFor, pure, tested), so stations stay at
+  absolute frequencies while retuning inside one block — a tapped
+  spike stays under the marker. Live mode was never affected (real
+  signals are absolute). The tuned marker, frequency readout and
+  signal-ID label all move to the tapped spike immediately; the "Now
+  playing" line also updates on the retune.
+  (4) Fine-tune controls (Theron: "could NOT find the fine-tune
+  controls"). Root cause: the "Fine tune" step buttons (±1k/±5k/±25k)
+  and fine slider existed since v1.0 but sat BELOW the waterfall
+  (230 dp) + zoom row + span button inside the scrolling radio
+  screen — below the fold on the Fold 5 cover screen, so he never
+  saw them. Fix: a dedicated fine-tune row right under the frequency
+  readout — large − / + buttons (56 dp) stepping by the selected size
+  and a middle step button cycling 1 kHz -> 5 kHz -> 25 kHz (same
+  step values as before; new pure FineTune.kt, tested, clamps to the
+  500 kHz–1.766 GHz radio range). The old step row and slider further
+  down are kept as-is; drag-to-tune is unchanged.
+  (5) CC-BY authors credited in-app (extended credits line: KB3JUV)
+  and here. JVM suite: 165 + 52 new v1.5 checks (band mapping, clip
+  lists, TTS-fallback gating, tap snap, demo anchor, fine-tune steps).
+  Built Dec 10, 2026 ~05:57 CST: SIGNATURE OK, same cert SHA-256
+  5ed343f441e1bb2bf43b6d1fce66ace75f7580a9af73240e0a669a46c55eb4d8
+  (keystore never regenerated), package com.therondunn007.sdr, versionCode 6,
+  versionName 1.5, sdkVersion 26, targetSdk 34, APK 6,371,166 bytes, SHA-256 00b08d31d944021c30f006e886328834413a66572c4b9dcf69505a03c38c34f7.
+  JVM suite re-run after the changes: 217/217 PASS (was 165; +52 v1.5
+  checks). Downloadable copies updated:
+  `~/workspace/your_files/sdr-radio/sdr-radio.apk` and
+  `~/workspace/goals/sdr-receive-app/files/sdr-radio/sdr-radio.apk`
+  (hashes match the build).
+- RELEASE STILL NEEDED (browser work, parent agent): publish release v1.5
+  on github.com/therondunn007/sdr-radio with the v1.5 APK, then run
+  `make_qr.py 1.5` and decode-verify the QR + share card against the
   release URL. `gh` CLI exists but is NOT authenticated — do not attempt
   a CLI release without auth.
 - UNTESTED ON REAL HARDWARE (no dongle/phone/emulator here): driver register
